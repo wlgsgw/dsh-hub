@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none" role="img" aria-label="DSH Hub">
+  <!-- 主体：账号中枢的六边形节点环（三个号围绕一个中心） -->
+  <circle cx="18" cy="18" r="5.6" stroke="#2f7cf6" stroke-width="2.2"/>
+  <circle cx="18" cy="18" r="2" fill="#2f7cf6"/>
+  <!-- 三个外节点：上、左下、右下 -->
+  <circle cx="18" cy="6.6" r="3.1" fill="#3aa675"/>
+  <circle cx="8.1" cy="24.1" r="3.1" fill="#c98a1e"/>
+  <circle cx="27.9" cy="24.1" r="3.1" fill="#2f7cf6" fill-opacity="0.55"/>
+  <!-- 连线：中心到外节点，端点留出呼吸感 -->
+  <path d="M18 12.4V9.7M14.4 20.9L10.1 22.6M21.6 20.9L25.9 22.6" stroke="#2f7cf6" stroke-width="1.8" stroke-linecap="round"/>
+</svg>

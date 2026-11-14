@@ -1,0 +1,13 @@
+node_modules/
+pnpm-debug.log*
+npm-debug.log*
+
+# 运行时配置（含反代地址与账号路径），示例见 dsh-hub.json.example
+dsh-hub.json
+hub.json
+
+# 本地运行时数据
+.logs/
+*.log
+.agent-tmp/
+coverage/

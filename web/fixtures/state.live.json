@@ -1,0 +1,805 @@
+{
+  "at": 1794637484706,
+  "hub": {
+    "home": "C:\\Users\\56100\\.dsh\\wb-hub",
+    "configFile": "C:\\Users\\56100\\Documents\\deepseek-harness\\default-workspace\\wb-hub\\hub.json",
+    "port": 8788
+  },
+  "accounts": [
+    {
+      "uid": "f9781ae3-a58b-4dd8-856d-028bf5b563a3",
+      "nickname": "可御风雪可燃冰🌟StatTrak",
+      "uin": "330125685633",
+      "phone": "",
+      "type": "personal",
+      "label": "",
+      "exp": 1797225611,
+      "expiresInHours": 718.92,
+      "tokenMask": "eyJhbGci…ANzPLw",
+      "hasRefreshToken": false,
+      "obtainedBy": "manual-paste",
+      "obtainedAt": 1794635820237,
+      "credits": {
+        "at": 1794637482495,
+        "left": 0,
+        "total": 2915,
+        "used": 2915,
+        "planName": "体验版",
+        "isPaidUser": false,
+        "groups": [
+          {
+            "kind": "plan_base",
+            "name": "套餐基础积分",
+            "total": 500,
+            "left": 0,
+            "used": 500
+          },
+          {
+            "kind": "plan_bonus",
+            "name": "套餐赠送积分",
+            "total": 0,
+            "left": 0,
+            "used": 0
+          },
+          {
+            "kind": "addon",
+            "name": "购买积分",
+            "total": 0,
+            "left": 0,
+            "used": 0
+          },
+          {
+            "kind": "benefit",
+            "name": "平台奖励积分",
+            "total": 2415,
+            "left": 0,
+            "used": 2415
+          }
+        ],
+        "packages": [
+          {
+            "code": "TCACA_code_007_nzdH5h4Nl0",
+            "total": 2365,
+            "left": 0,
+            "used": 2365
+          },
+          {
+            "code": "TCACA_code_008_cfWoLwvjU4",
+            "total": 500,
+            "left": 0,
+            "used": 500
+          },
+          {
+            "code": "TCACA_code_030_BjSt89qTvr",
+            "total": 50,
+            "left": 0,
+            "used": 50
+          }
+        ]
+      },
+      "active": true,
+      "broken": false
+    }
+  ],
+  "activeUid": "f9781ae3-a58b-4dd8-856d-028bf5b563a3",
+  "proxy": {
+    "url": "http://127.0.0.1:8787",
+    "health": {
+      "up": true,
+      "ok": true,
+      "upstream": {
+        "type": "anthropic",
+        "baseURL": "https://api.deepseek.com/anthropic",
+        "keys": 1
+      },
+      "credit": {
+        "mode": "direct",
+        "direct": true,
+        "wbipc": false,
+        "fallbackToKey": true,
+        "quotaFallbackModel": "hy3"
+      },
+      "models": [
+        "deepseek-flash",
+        "deepseek-v4-pro",
+        "hy4",
+        "hy3"
+      ],
+      "clientTokenRequired": true
+    },
+    "tokenFile": "C:\\Users\\56100\\Documents\\deepseek-harness\\default-workspace\\wb-proxy-plugin\\logs\\token.json",
+    "token": {
+      "file": "C:\\Users\\56100\\Documents\\deepseek-harness\\default-workspace\\wb-proxy-plugin\\logs\\token.json",
+      "present": true,
+      "parseable": true,
+      "sub": "4080cadc-87d8-4f7f-a721-04e378383f56",
+      "exp": 1797229342,
+      "scannedAt": "2026-11-14T06:23:30.1752273Z"
+    },
+    "snapshot": {
+      "file": "C:\\Users\\56100\\.workbuddy\\storage\\skeleton\\account-snapshot.json",
+      "present": true,
+      "uid": "4080cadc-87d8-4f7f-a721-04e378383f56",
+      "nickname": "晴天",
+      "type": "personal",
+      "editionType": "free",
+      "isPro": false,
+      "savedAt": 1794637353950
+    },
+    "aligned": true,
+    "tokenFileConfigured": "C:\\Users\\56100\\Documents\\deepseek-harness\\default-workspace\\wb-proxy-plugin\\logs\\token.json"
+  },
+  "upstreamAccounts": {
+    "available": true,
+    "accounts": [
+      {
+        "uid": "f9781ae3-a58b-4dd8-856d-028bf5b563a3",
+        "nickname": "可御风雪可燃冰🌟StatTrak",
+        "uin": "330125685633",
+        "phone": "",
+        "type": "personal",
+        "lastLogin": true
+      }
+    ]
+  },
+  "checkin": {
+    "active": true,
+    "todayCheckedIn": true,
+    "streakDays": 11,
+    "todayCredit": 100,
+    "dailyCredit": 100,
+    "totalCredits": 1100,
+    "checkinDates": [
+      "2026-11-14",
+      "2026-11-08",
+      "2026-11-07",
+      "2026-10-31",
+      "2026-10-25",
+      "2026-10-24",
+      "2026-10-18",
+      "2026-10-17",
+      "2026-10-13",
+      "2026-10-11",
+      "2026-10-10"
+    ]
+  },
+  "credits": {
+    "at": 1794637482495,
+    "left": 0,
+    "total": 2915,
+    "used": 2915,
+    "planName": "体验版",
+    "isPaidUser": false,
+    "groups": [
+      {
+        "kind": "plan_base",
+        "name": "套餐基础积分",
+        "total": 500,
+        "left": 0,
+        "used": 500
+      },
+      {
+        "kind": "plan_bonus",
+        "name": "套餐赠送积分",
+        "total": 0,
+        "left": 0,
+        "used": 0
+      },
+      {
+        "kind": "addon",
+        "name": "购买积分",
+        "total": 0,
+        "left": 0,
+        "used": 0
+      },
+      {
+        "kind": "benefit",
+        "name": "平台奖励积分",
+        "total": 2415,
+        "left": 0,
+        "used": 2415
+      }
+    ],
+    "packages": [
+      {
+        "code": "TCACA_code_007_nzdH5h4Nl0",
+        "total": 2365,
+        "left": 0,
+        "used": 2365
+      },
+      {
+        "code": "TCACA_code_008_cfWoLwvjU4",
+        "total": 500,
+        "left": 0,
+        "used": 500
+      },
+      {
+        "code": "TCACA_code_030_BjSt89qTvr",
+        "total": 50,
+        "left": 0,
+        "used": 50
+      }
+    ]
+  },
+  "usage": {
+    "days": 30,
+    "daily": [
+      {
+        "day": "2026-10-16",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-10-17",
+        "workbuddyCredit": 80.26,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-10-18",
+        "workbuddyCredit": 113.48,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-10-19",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-10-20",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-10-21",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-10-22",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-10-23",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-10-24",
+        "workbuddyCredit": 1764.3,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-10-25",
+        "workbuddyCredit": 542.11,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-10-26",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-10-27",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-10-28",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-10-29",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-10-30",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-10-31",
+        "workbuddyCredit": 685.98,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-11-01",
+        "workbuddyCredit": 423.9,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-11-02",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-11-03",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-11-04",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-11-05",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-11-06",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-11-07",
+        "workbuddyCredit": 407.9,
+        "proxyRequests": 2272,
+        "proxyErrors": 14,
+        "proxyInputTokens": 76076254,
+        "proxyOutputTokens": 250910
+      },
+      {
+        "day": "2026-11-08",
+        "workbuddyCredit": 15.25,
+        "proxyRequests": 3818,
+        "proxyErrors": 26,
+        "proxyInputTokens": 549556231,
+        "proxyOutputTokens": 1835152
+      },
+      {
+        "day": "2026-11-09",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-11-10",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-11-11",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-11-12",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-11-13",
+        "workbuddyCredit": 0,
+        "proxyRequests": 0,
+        "proxyErrors": 0,
+        "proxyInputTokens": 0,
+        "proxyOutputTokens": 0
+      },
+      {
+        "day": "2026-11-14",
+        "workbuddyCredit": 3.99,
+        "proxyRequests": 427,
+        "proxyErrors": 38,
+        "proxyInputTokens": 53060656,
+        "proxyOutputTokens": 152903
+      }
+    ],
+    "today": {
+      "workbuddyCredit": 3.99,
+      "proxyRequests": 427,
+      "proxyErrors": 38,
+      "curveLoss": 54.09,
+      "unexplained": 50.1
+    },
+    "sources": {
+      "workbuddy": {
+        "available": true,
+        "reason": null
+      },
+      "proxy": {
+        "available": true,
+        "reason": null,
+        "totals": {
+          "requests": 6517,
+          "inputTokens": 678693141,
+          "outputTokens": 2238965,
+          "errors": 78,
+          "direct": 3171,
+          "wbipc": 0,
+          "http": 0
+        }
+      },
+      "curve": {
+        "points": 10
+      }
+    },
+    "recentMessages": [
+      {
+        "at": 1794633963709,
+        "sessionId": "e26b28dd-8492-4f8a-bcb9-9480bef19342",
+        "title": "WorkBuddy每日签到与Buddy旅行",
+        "model": "deepseek-v4.1-flash",
+        "credit": 3.99
+      },
+      {
+        "at": 1794107331667,
+        "sessionId": "f89ca723-c1ac-4ae1-8d43-623c9ca59872",
+        "title": "完善dsh的反代功能",
+        "model": "deepseek-v4.1-flash",
+        "credit": 14.68
+      },
+      {
+        "at": 1794100708907,
+        "sessionId": "5fa05c4d-5cd3-4db7-a9c8-066c4e572f97",
+        "title": "WorkBuddy 每日签到领积分",
+        "model": "deepseek-v4.1-flash",
+        "credit": 0.57
+      },
+      {
+        "at": 1794043779949,
+        "sessionId": "551ce207-7b23-4b4f-9593-f2eff6056df9",
+        "title": "WorkBuddy每日签到与Buddy旅行",
+        "model": "deepseek-v4.1-flash",
+        "credit": 1.83
+      },
+      {
+        "at": 1794041815556,
+        "sessionId": "0c91af26-76a7-41a3-985a-786daad2654b",
+        "title": "质疑并优化一切指令",
+        "model": "kimi-k3.1-pro",
+        "credit": 404.79
+      },
+      {
+        "at": 1794029522621,
+        "sessionId": "901fbe8d-c3eb-4570-9f4d-dcba67330455",
+        "title": "WorkBuddy 每日签到领积分",
+        "model": "deepseek-v4.1-flash",
+        "credit": 1.28
+      },
+      {
+        "at": 1793514425631,
+        "sessionId": "dd06f211-4448-40ff-86b0-b8b4e615cf27",
+        "title": "接管 handover-nav 项目",
+        "model": "glm-5.3-flash",
+        "credit": 336.39
+      },
+      {
+        "at": 1793512405644,
+        "sessionId": "19cffe87-62f9-41ff-aff1-9f59d01e102d",
+        "title": "汽水音乐接入权限问题",
+        "model": "glm-5.3-flash",
+        "credit": 61.69
+      },
+      {
+        "at": 1793499581044,
+        "sessionId": "1d320f25-c6dc-4f66-89df-11d84e59ffab",
+        "title": "新对话开始",
+        "model": "space-bunny",
+        "credit": 0.48
+      },
+      {
+        "at": 1793494784190,
+        "sessionId": "c6472fcf-07f4-49a8-b1ac-2e042fcd111f",
+        "title": "开发0.5秒响应的识图AI",
+        "model": "custom-local:deepseek-flash",
+        "credit": 19.74
+      },
+      {
+        "at": 1793493676127,
+        "sessionId": "31da0a94-5ec0-4017-8339-da5aebd1aff4",
+        "title": "WorkBuddy 每日签到领积分",
+        "model": "glm-5.3-flash",
+        "credit": 5.6
+      },
+      {
+        "at": 1793442538771,
+        "sessionId": "c8251bfe-9dd8-45ab-87da-69a545b52c8f",
+        "title": "Buddy 加油站打卡检查",
+        "model": "deepseek-v4.1-flash",
+        "credit": 3.16
+      },
+      {
+        "at": 1793440209373,
+        "sessionId": "e9e2e41d-a86d-4598-8b2c-0f41444b8f55",
+        "title": "解散 Download 中分类文件夹",
+        "model": "glm-5.3-flash",
+        "credit": 6.17
+      },
+      {
+        "at": 1793439611004,
+        "sessionId": "33690909-fe89-4e72-96ae-7cb4c0c898b3",
+        "title": "询问情况",
+        "model": "glm-5.3-flash",
+        "credit": 557.22
+      },
+      {
+        "at": 1793439239655,
+        "sessionId": "0b65e885-6fce-401c-992b-2b40d5c2dfdb",
+        "title": "CMD 突然闪到前台问题",
+        "model": "space-bunny",
+        "credit": 73.52
+      },
+      {
+        "at": 1793434899750,
+        "sessionId": "55499a5e-f72c-4b28-bdb8-46b6d0edc0bc",
+        "title": "删除dsh相关内容",
+        "model": "step-5-preview",
+        "credit": 32.63
+      },
+      {
+        "at": 1793424417618,
+        "sessionId": "62a6e4c8-9296-4ce2-bdba-8fe2165a043d",
+        "title": "WorkBuddy每日签到与Buddy旅行",
+        "model": "hy3",
+        "credit": 13.28
+      },
+      {
+        "at": 1792920983706,
+        "sessionId": "d6812c36-691f-4939-9188-8442b21629ba",
+        "title": "按正常方式回复",
+        "model": "space-bunny",
+        "credit": 368.35
+      },
+      {
+        "at": 1792902351255,
+        "sessionId": "b1922e34-bfb2-4751-8bba-e1fc4db88771",
+        "title": "战争雷霆测试与日常开发",
+        "model": "deepseek-v4.1-flash",
+        "credit": 172.5
+      },
+      {
+        "at": 1792901004004,
+        "sessionId": "33b143eb-bd0d-4158-b89f-fc40712b5e71",
+        "title": "WorkBuddy每日签到与Buddy旅行",
+        "model": "deepseek-v4.1-flash",
+        "credit": 0.59
+      },
+      {
+        "at": 1792864998763,
+        "sessionId": "05c23bae-f64e-40fc-8647-cdbe1c5c1b8d",
+        "title": "战争雷霆签到 + WorkBuddy签到（休眠版 v3.1）",
+        "model": "step-5-preview",
+        "credit": 0.67
+      },
+      {
+        "at": 1792843939968,
+        "sessionId": "594c1716-d1fa-4463-9fdc-102e038be968",
+        "title": "在 DSH 与 WorkBuddy 下载 dsh-pilot",
+        "model": "deepseek-v4.1-flash",
+        "credit": 3
+      },
+      {
+        "at": 1792843383400,
+        "sessionId": "6564d08a-e7bb-47f0-ad16-ada83bbd7039",
+        "title": "便携式AI Token用量提取程序",
+        "model": "deepseek-v4.1-flash",
+        "credit": 4.77
+      },
+      {
+        "at": 1792826232890,
+        "sessionId": "91fe7e87-f2e5-400a-8275-49d98fb80703",
+        "title": "测试引擎控制遍历A、B、C点",
+        "model": "deepseek-v4.1-flash",
+        "credit": 1734.89
+      },
+      {
+        "at": 1792820083785,
+        "sessionId": "7034fa7d-6cde-4b1e-9080-4835189892af",
+        "title": "执行战雷每日签到",
+        "model": "deepseek-v4.1-flash",
+        "credit": 16.96
+      },
+      {
+        "at": 1792816173953,
+        "sessionId": "bb19401a-e59b-43c4-afa9-08cbc6da0b23",
+        "title": "WorkBuddy每日签到与Buddy旅行",
+        "model": "deepseek-v4.1-flash",
+        "credit": 0.75
+      },
+      {
+        "at": 1792806203390,
+        "sessionId": "10bf1e8b-eb9f-4adf-a6c4-2b1dc8c337c7",
+        "title": "战雷引擎迭代学习",
+        "model": "glm-5.3-flash",
+        "credit": 2.57
+      },
+      {
+        "at": 1792806120400,
+        "sessionId": "72a54f41-861b-4c20-b201-c8c9ac227a57",
+        "title": "战争雷霆签到 + WorkBuddy签到（休眠版 v3.1）",
+        "model": "deepseek-v4.1-flash",
+        "credit": 0.75
+      },
+      {
+        "at": 1792806120084,
+        "sessionId": "5f9bf14b-1c93-4358-8d9e-dfce4eeba8db",
+        "title": "WorkBuddy每日签到与Buddy旅行",
+        "model": "deepseek-v4.1-flash",
+        "credit": 0.61
+      },
+      {
+        "at": 1792317638127,
+        "sessionId": "bba61186-1abf-402d-8023-7503d3bc51d5",
+        "title": "定时休眠（10分钟后）",
+        "model": "glm-5.3-flash",
+        "credit": 0.41
+      }
+    ]
+  },
+  "curve": [
+    {
+      "ts": 1794635491741,
+      "left": 54.09000001,
+      "total": 2915,
+      "plan": "体验版"
+    },
+    {
+      "ts": 1794635497107,
+      "left": 54.09000001,
+      "total": 2915,
+      "plan": "体验版"
+    },
+    {
+      "ts": 1794635539243,
+      "left": 49.36000001,
+      "total": 2915,
+      "plan": "体验版"
+    },
+    {
+      "ts": 1794635605090,
+      "left": 45.43000001,
+      "total": 2915,
+      "plan": "体验版"
+    },
+    {
+      "ts": 1794635633596,
+      "left": 45.43000001,
+      "total": 2915,
+      "plan": "体验版"
+    },
+    {
+      "ts": 1794635699713,
+      "left": 44.00000001,
+      "total": 2915,
+      "plan": "体验版"
+    },
+    {
+      "ts": 1794635726572,
+      "left": 43.41000001,
+      "total": 2915,
+      "plan": "体验版"
+    },
+    {
+      "ts": 1794635814287,
+      "left": 39.59000001,
+      "total": 2915,
+      "plan": "体验版"
+    },
+    {
+      "ts": 1794635863046,
+      "left": 36.42000001,
+      "total": 2915,
+      "plan": "体验版"
+    },
+    {
+      "ts": 1794637482495,
+      "left": 0,
+      "total": 2915,
+      "plan": "体验版"
+    }
+  ],
+  "curveDeltas": [
+    {
+      "at": 1794635539243,
+      "delta": 4.73
+    },
+    {
+      "at": 1794635605090,
+      "delta": 3.93
+    },
+    {
+      "at": 1794635699713,
+      "delta": 1.43
+    },
+    {
+      "at": 1794635726572,
+      "delta": 0.59
+    },
+    {
+      "at": 1794635814287,
+      "delta": 3.82
+    },
+    {
+      "at": 1794635863046,
+      "delta": 3.17
+    },
+    {
+      "at": 1794637482495,
+      "delta": 36.42
+    }
+  ],
+  "alarm": {
+    "lowCredit": 50
+  }
+}

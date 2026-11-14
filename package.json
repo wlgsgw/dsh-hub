@@ -1,0 +1,67 @@
+{
+  "name": "dsh-hub",
+  "version": "0.2.0",
+  "description": "DSH Hub：在 DSH 侧栏里管理 WorkBuddy 反代账号 —— 多账号库、一键切换、积分与消耗对账，服务进程内直连，不占端口。",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./dist/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./dsh-hub.json.example": "./dsh-hub.json.example",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "src",
+    "dist",
+    "locale",
+    "docs",
+    "icon.svg",
+    "dsh-hub.json.example",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "workbuddy",
+    "hub",
+    "sidebar",
+    "panel"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wlgsgw/dsh-hub.git"
+  },
+  "homepage": "https://github.com/wlgsgw/dsh-hub#readme",
+  "bugs": {
+    "url": "https://github.com/wlgsgw/dsh-hub/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    },
+    "compatibility": {
+      "dsh": ">=0.2.1-rc.1",
+      "profiles": [
+        "desktop",
+        "web"
+      ],
+      "notes": "宿主半边只用 ctx.effect + webServer.register(kind: 'prefix')；客户端 bundle 只 require('react') 并走 ctx.slots，因此不依赖 client-runtime / connection / locale / ui-settings。"
+    }
+  }
+}

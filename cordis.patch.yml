@@ -1,0 +1,14 @@
+# dsh-hub 包内 bundle 层（由 DSH loader 在 profile 的 bundle 列表里装配）
+#
+# 这是**包自带**的 patch 层，不是用户手改的 profile/cordis.patch.yml。
+# 安装方式：Plugins > 添加插件 > 选择本目录（或 plugin_manager install_bundle）。
+#
+# 回滚：从 profile 的 dsh.profile.bundles 与 dependencies 删掉 "dsh-hub"，
+#   删除 <profile>/node_modules/dsh-hub，重启 DSH（loader patch 只在启动时装配）。
+- insert:
+    # 宿主半边：在宿主进程内跑 DSH Hub 服务，挂到同源前缀路由 /dsh-hub
+    - id: dsh-hub
+      name: 'dsh-hub'
+      config:
+        # 可选：接收服务日志的函数（entry => void），默认写 ctx.logger。
+        # log: !!js (entry) => console.log('[dsh-hub]', entry)

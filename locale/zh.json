@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DSH Hub",
+    "description": "在 DSH 侧栏里管理 WorkBuddy 反代账号：账号库、一键切换、积分余额，以及 WorkBuddy 库 / 反代请求日志 / 余额曲线三源对账的积分消耗。服务跑在 DSH 宿主进程内，挂在同源路由 /dsh-hub 上，因此不额外占端口，hub token 也不会下发到浏览器。在左侧侧栏点 DSH Hub 图标打开；切换会原子写反代 token.json 与 WorkBuddy account-snapshot.json、发探针验证，探针失败自动回滚。关掉插件只会停掉后台积分轮询，不会删除任何文件。",
+    "detail": "docs/DETAIL.md"
+  }
+}

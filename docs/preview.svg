@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300" fill="none" role="img" aria-label="DSH Hub panel layout">
+  <!-- 画布底色：浅色，深浅两主题下都能读 -->
+  <rect width="640" height="300" fill="#f6f8fc"/>
+  <rect x="24" y="24" width="592" height="252" rx="14" fill="#ffffff" stroke="#dbe3f0"/>
+
+  <!-- 左侧：侧栏图标条 -->
+  <rect x="40" y="40" width="46" height="220" rx="10" fill="#eef2fa"/>
+  <circle cx="63" cy="62" r="7" fill="#c9d5e8"/>
+  <circle cx="63" cy="86" r="7" fill="#c9d5e8"/>
+  <rect x="54" y="110" width="18" height="18" rx="6" fill="#2f7cf6"/>
+  <circle cx="63" cy="152" r="7" fill="#c9d5e8"/>
+  <circle cx="63" cy="176" r="7" fill="#c9d5e8"/>
+
+  <!-- 中：账号卡列表 -->
+  <rect x="100" y="40" width="210" height="58" rx="10" fill="#ffffff" stroke="#2f7cf6" stroke-width="2"/>
+  <rect x="114" y="54" width="86" height="9" rx="4.5" fill="#5d6b82"/>
+  <rect x="114" y="71" width="132" height="7" rx="3.5" fill="#c3cddd"/>
+  <circle cx="288" cy="60" r="8" fill="#3aa675"/>
+
+  <rect x="100" y="108" width="210" height="58" rx="10" fill="#ffffff" stroke="#dbe3f0"/>
+  <rect x="114" y="122" width="70" height="9" rx="4.5" fill="#5d6b82"/>
+  <rect x="114" y="139" width="118" height="7" rx="3.5" fill="#c3cddd"/>
+  <circle cx="288" cy="128" r="8" fill="#c3cddd"/>
+
+  <rect x="100" y="176" width="210" height="58" rx="10" fill="#ffffff" stroke="#dbe3f0"/>
+  <rect x="114" y="190" width="94" height="9" rx="4.5" fill="#5d6b82"/>
+  <rect x="114" y="207" width="126" height="7" rx="3.5" fill="#c3cddd"/>
+  <circle cx="288" cy="196" r="8" fill="#c98a1e"/>
+
+  <!-- 右：余额曲线 + 消耗柱 -->
+  <rect x="326" y="40" width="274" height="98" rx="10" fill="#ffffff" stroke="#dbe3f0"/>
+  <path d="M344 118C378 112 396 96 420 100C446 104 462 78 492 82C518 85 540 66 578 58"
+        stroke="#2f7cf6" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M344 118C378 112 396 96 420 100C446 104 462 78 492 82C518 85 540 66 578 58V128H344Z"
+        fill="#2f7cf6" fill-opacity="0.10"/>
+  <circle cx="578" cy="58" r="4" fill="#2f7cf6"/>
+
+  <rect x="326" y="150" width="274" height="84" rx="10" fill="#ffffff" stroke="#dbe3f0"/>
+  <rect x="346" y="206" width="18" height="14" rx="3" fill="#2f7cf6"/>
+  <rect x="378" y="194" width="18" height="26" rx="3" fill="#2f7cf6"/>
+  <rect x="410" y="200" width="18" height="20" rx="3" fill="#3aa675"/>
+  <rect x="442" y="184" width="18" height="36" rx="3" fill="#2f7cf6"/>
+  <rect x="474" y="192" width="18" height="28" rx="3" fill="#c98a1e"/>
+  <rect x="506" y="188" width="18" height="32" rx="3" fill="#2f7cf6"/>
+  <rect x="538" y="198" width="18" height="22" rx="3" fill="#3aa675"/>
+  <rect x="346" y="164" width="72" height="8" rx="4" fill="#c3cddd"/>
+
+  <rect x="326" y="246" width="274" height="14" rx="7" fill="#eef2fa"/>
+  <rect x="326" y="246" width="168" height="14" rx="7" fill="#2f7cf6" fill-opacity="0.25"/>
+</svg>

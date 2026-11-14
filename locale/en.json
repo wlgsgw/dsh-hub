@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DSH Hub",
+    "description": "Manage the WorkBuddy credit-proxy accounts from the DSH sidebar: account library, one-click switch, credit balance with a spend reconciliation across the WorkBuddy database, the proxy request log and the balance curve. The service runs inside the DSH Host process itself and is served on the same-origin route /dsh-hub, so there is no second port and the hub token never reaches the browser. Open the DSH Hub icon in the left sidebar; switching writes the proxy token file and the WorkBuddy account snapshot, probes the new account, and rolls back when the probe fails. Turn the plugin off to stop the background credit polling; no file is deleted.",
+    "detail": "docs/DETAIL.md"
+  }
+}
