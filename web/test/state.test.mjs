@@ -183,6 +183,8 @@ await check('createPoller(): 立即 tick 且并发不叠加', async () => {
 await check('actions 表覆盖全部端点', async () => {
   const names = Object.keys(actions).sort();
   assert.deepEqual(names, [
+    'codebuddyStatus',
+    'importCodebuddy',
     'labelAccount',
     'pasteToken',
     'pollQr',
@@ -190,6 +192,7 @@ await check('actions 表覆盖全部端点', async () => {
     'refreshCredentials',
     'removeAccount',
     'scanLogin',
+    'setRegion',
     'startQr',
     'state',
     'switchAccount',

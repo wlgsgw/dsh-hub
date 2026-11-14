@@ -18,6 +18,52 @@
 
 装完重启 DSH（bundle patch 只在启动时装配），左侧侧栏会多出 **DSH Hub** 图标（order 35，紧挨 Purge 之后）。
 
+## 区域（国内版 / 国际版）
+
+WorkBuddy 有多套独立部署，账号与积分**互不通用**，token 也不能跨区使用：
+
+| 区域 id | 站点 | 反代出网点 |
+|---|---|---|
+| `cn` | www.workbuddy.cn | copilot.tencent.com |
+| `intl` | www.workbuddy.ai | www.workbuddy.ai |
+| `global` | www.codebuddy.ai | www.codebuddy.ai |
+
+三者的 realm / billing / signin 路径完全一致，只是 host 不同，所以同一套代码换 baseURL 即可。
+每个账号记录带 `region` 字段，积分查询、token 探针、反代切换都按它选端点。
+
+### 从 CodeBuddy 客户端直接读取国际版账号（不用扫码）
+
+国际版登录在 **CodeBuddy** 客户端里（`CodeBuddy.exe`），扫码流程不适用。dsh-hub 直接读它的本地登录态：
+
+```
+%APPDATA%\CodeBuddy\Local State
+  └─ os_crypt.encrypted_key  →  DPAPI(CurrentUser) → AES-256 密钥
+%APPDATA%\CodeBuddy\User\globalStorage\state.vscdb
+  └─ secret://{tencent-cloud.coding-copilot / planning-genie.new.accessToken}
+      → v10 块：'v10' + 12B nonce + ciphertext + 16B tag
+      → AES-256-GCM 解密 → { account, auth:{accessToken,refreshToken} }
+```
+
+面板「账号」栏第一张卡就是入口：**读取并保存**，可勾选直接设为当前反代账号。
+只读，不修改 CodeBuddy 任何状态。
+
+### 反代上游随区域切换
+
+切号成功后 dsh-hub 会调反代的
+
+```
+POST http://127.0.0.1:8787/admin/direct-upstream
+x-api-key: <proxy.clientToken>
+{"baseURL":"https://www.codebuddy.ai"}
+```
+
+把出网点挪到同一片云；失败只记日志，不回滚账号切换。
+
+### 扫码登录（国内版 / 全球站）
+
+微信扫码全链路无浏览器依赖：OneID `social/wechat/login` → `qrconnect` → 长轮询 →
+`social/wechat/callback` → WorkBuddy `signin/verify` → `signin/finalize`，拿到 access_token 入库。
+
 ## 配置
 
 服务读包根目录的 `dsh-hub.json`；没有就从 `dsh-hub.json.example` 复制一份：

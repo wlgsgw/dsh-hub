@@ -8,6 +8,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync } from 'node
 import { writeFileSync as writeFileRaw } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { inferRegion, normalizeRegion } from './regions.mjs';
 
 const EMPTY = { version: 1, activeUid: null, accounts: [] };
 
@@ -73,6 +74,32 @@ export class AccountStore {
     return this.data.accounts.map((account) => this.#publicView(account));
   }
 
+  /** 按区域取账号（不传则不筛）。 */
+  listByRegion(region) {
+    const wanted = region === undefined ? null : normalizeRegion(region);
+    return this.data.accounts
+      .filter((account) => wanted === null || normalizeRegion(account.region) === wanted)
+      .map((account) => this.#publicView(account));
+  }
+
+  /** 每个区域各有多少账号，面板用来画切换标。 */
+  regionCounts() {
+    const counts = {};
+    for (const account of this.data.accounts) {
+      const region = normalizeRegion(account.region);
+      counts[region] = (counts[region] ?? 0) + 1;
+    }
+    return counts;
+  }
+
+  setRegion(uid, region) {
+    const account = this.raw(uid);
+    if (account === null) throw new Error('unknown uid ' + uid);
+    account.region = normalizeRegion(region);
+    this.#save();
+    return this.#publicView(account);
+  }
+
   raw(uid) {
     return this.data.accounts.find((account) => account.uid === uid) ?? null;
   }
@@ -84,6 +111,7 @@ export class AccountStore {
   #publicView(account) {
     const remainingMs = Number(account.exp) * 1000 - Date.now();
     return {
+      region: normalizeRegion(account.region),
       uid: account.uid,
       nickname: account.nickname ?? '',
       uin: account.uin ?? '',
@@ -121,6 +149,11 @@ export class AccountStore {
       exp: Number(payload.exp ?? record.exp ?? 0) || null,
       obtainedAt: Date.now(),
       obtainedBy: record.obtainedBy ?? 'unknown',
+      region: inferRegion({
+        region: record.region ?? existing?.region,
+        payload,
+        baseURL: record.baseURL,
+      }),
       lastCredits: existing?.lastCredits ?? null,
     };
     if (existing === undefined) this.data.accounts.push(next);

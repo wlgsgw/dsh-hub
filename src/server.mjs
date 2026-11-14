@@ -25,9 +25,11 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { readConfig } from './paths.mjs';
 import { AccountStore } from './store.mjs';
 import { describeToken, normalizePastedToken, scanWorkbuddyToken } from './login.mjs';
+import { codebuddyStatus, readCodebuddySession } from './codebuddy-scan.mjs';
 import { pollQrSignin, startQrSignin } from './qrsignin.mjs';
+import { REGIONS, apiFor, normalizeRegion } from './regions.mjs';
 import { fetchAccounts, fetchCheckin, fetchCredits, probeToken } from './upstream.mjs';
-import { switchAccount, readTokenFile } from './switch.mjs';
+import { alignUpstream, switchAccount, readTokenFile } from './switch.mjs';
 import { accountsAligned, proxyHealth, readProxyToken, readSnapshot } from './health.mjs';
 import { buildUsageReport, creditDeltas, readCreditCurve, readProxyUsage, readWorkbuddyUsage } from './usage.mjs';
 import { renderPanel, renderLoginHelper } from './ui.mjs';
@@ -68,7 +70,7 @@ function recordCurvePoint(uid, credits) {
 async function refreshCredits(uid) {
   const account = store.raw(uid);
   if (account === null) throw new Error(`unknown uid ${uid}`);
-  const credits = await fetchCredits(cfg.api, account.token);
+  const credits = await fetchCredits(apiFor(account.region, cfg.api.timeoutMs), account.token);
   store.setCredits(uid, credits);
   recordCurvePoint(uid, credits);
   log({ route: 'credits', uid, left: credits.left, total: credits.total });
@@ -98,7 +100,7 @@ async function buildState({ refresh = false } = {}) {
       const target = store.active();
       if (target === null) return { available: false, reason: 'no active account' };
       try {
-        return { available: true, accounts: await fetchAccounts(cfg.api, target.token) };
+        return { available: true, accounts: await fetchAccounts(apiFor(target.region, cfg.api.timeoutMs), target.token) };
       } catch (error) {
         return { available: false, reason: String(error?.message ?? error) };
       }
@@ -107,7 +109,7 @@ async function buildState({ refresh = false } = {}) {
       const target = store.active();
       if (target === null) return null;
       try {
-        return await fetchCheckin(cfg.api, target.token);
+        return await fetchCheckin(apiFor(target.region, cfg.api.timeoutMs), target.token);
       } catch {
         return null;
       }
@@ -125,6 +127,8 @@ async function buildState({ refresh = false } = {}) {
   return {
     at: Date.now(),
     hub: { home: cfg.home, configFile: cfg.configFile, port: cfg.listen?.port ?? 8788 },
+    regions: Object.values(REGIONS).map((region) => ({ id: region.id, label: region.label, short: region.short, baseURL: region.baseURL })),
+    regionCounts: store.regionCounts(),
     accounts,
     activeUid,
     proxy: {
@@ -216,7 +220,7 @@ async function handleSwitch(res, body) {
 
   // Gate 2: the stored token must still be accepted by WorkBuddy. A rejected token in
   // token.json makes the proxy rescan process memory (~2 min of failures) - never write one.
-  const validity = await probeToken(cfg.api, account.token);
+  const validity = await probeToken(apiFor(account.region, cfg.api.timeoutMs), account.token);
   if (!validity.ok) return reply(res, 409, { ok: false, error: 'token rejected: ' + validity.error });
   if (dryRun) return reply(res, 200, { ok: true, dryRun: true, uid, left: validity.left });
 
@@ -228,10 +232,12 @@ async function handleSwitch(res, body) {
       log,
     });
     store.setActive(uid);
+    // 区域切换必须同时把反代出网点挪到同一片云，否则 token 会被对面的网关拒掉。
+    const aligned = await alignUpstream(cfg.proxy, account.region, log);
     cache = { state: null, at: 0 };
     // Refresh nickname/uin from the account the token actually belongs to.
     try {
-      const upstream = await fetchAccounts(cfg.api, account.token);
+      const upstream = await fetchAccounts(apiFor(account.region, cfg.api.timeoutMs), account.token);
       const match = upstream.find((item) => item.uid === uid);
       if (match !== undefined) {
         store.upsert({
@@ -246,7 +252,7 @@ async function handleSwitch(res, body) {
     } catch (error) {
       log({ route: 'switch', step: 'enrich-failed', error: String(error?.message ?? error) });
     }
-    return reply(res, 200, { ok: true, ...result });
+    return reply(res, 200, { ok: true, region: account.region, upstream: aligned, ...result });
   } catch (error) {
     return reply(res, 409, { ok: false, error: String(error?.message ?? error) });
   }
@@ -285,9 +291,53 @@ async function handler(req, res) {
       return send(res, 400, { ok: false, error: 'uid or all:true required' });
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/login/codebuddy/status') {
+      return send(res, 200, { ok: true, codebuddy: codebuddyStatus() });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/login/codebuddy') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const session = readCodebuddySession({});
+      // CodeBuddy 登录的一定是国际版；显式区域优先，便于用户纠正。
+      const region = normalizeRegion(body?.region ?? 'global');
+      const probe = await probeToken(apiFor(region, cfg.api.timeoutMs), session.accessToken);
+      const account = store.upsert(
+        {
+          token: session.accessToken,
+          refreshToken: session.refreshToken,
+          obtainedBy: 'codebuddy-state',
+          nickname: session.nickname,
+          uin: session.uin,
+          type: session.type,
+          region,
+          baseURL: REGIONS[region].baseURL,
+        },
+        { makeActive: body?.makeActive === true },
+      );
+      cache = { state: null, at: 0 };
+      let aligned = null;
+      if (body?.makeActive === true) {
+        const raw = store.raw(account.uid);
+        const health = await proxyHealth(cfg.proxy);
+        if (health.up) {
+          await switchAccount({
+            proxy: cfg.proxy,
+            accountSnapshot: cfg.workbuddy.accountSnapshot,
+            account: raw,
+            log,
+          });
+          store.setActive(account.uid);
+          aligned = await alignUpstream(cfg.proxy, region, log);
+        }
+      }
+      return send(res, 200, { ok: true, account, region, probe, upstream: aligned });
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/login/qr/start') {
-      const started = await startQrSignin({});
-      return send(res, 200, { ok: true, ...started });
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const region = normalizeRegion(body?.region);
+      const started = await startQrSignin({ region });
+      return send(res, 200, { ok: true, region, ...started });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/login/qr/poll') {
@@ -298,8 +348,16 @@ async function handler(req, res) {
       if (result.status !== 'ready') return send(res, 200, { ok: true, ...result });
       // 拿到 access_token → 入库（默认设为当前反代账号，扫码用户明确点了"用作当前账号"）
       const described = describeToken(result.token);
+      const region = normalizeRegion(result.region ?? body?.region);
       const account = store.upsert(
-        { token: result.token, refreshToken: result.refreshToken, obtainedBy: 'wechat-qr', nickname: described?.nickname },
+        {
+          token: result.token,
+          refreshToken: result.refreshToken,
+          obtainedBy: 'wechat-qr',
+          nickname: described?.nickname,
+          region,
+          baseURL: REGIONS[region].baseURL,
+        },
         { makeActive: body?.makeActive === true },
       );
       cache = { state: null, at: 0 };
@@ -309,7 +367,7 @@ async function handler(req, res) {
           const raw = store.raw(account.uid);
           const health = await proxyHealth(cfg.proxy);
           if (!health.up) throw new Error('proxy offline: ' + (health.error || cfg.proxy.baseURL));
-          const validity = await probeToken(cfg.api, raw.token);
+          const validity = await probeToken(apiFor(raw.region, cfg.api.timeoutMs), raw.token);
           if (!validity.ok) throw new Error('token rejected: ' + validity.error);
           await switchAccount({
             proxy: cfg.proxy,
@@ -330,8 +388,16 @@ async function handler(req, res) {
       const pasted = normalizePastedToken(body?.token);
       const described = describeToken(pasted);
       if (described === null) return send(res, 400, { ok: false, error: 'not a JWT / Bearer token' });
+      const region = normalizeRegion(body?.region);
       const account = store.upsert(
-        { token: pasted, obtainedBy: 'manual-paste', label: body?.label, nickname: described.nickname },
+        {
+          token: pasted,
+          obtainedBy: 'manual-paste',
+          label: body?.label,
+          nickname: described.nickname,
+          region,
+          baseURL: REGIONS[region].baseURL,
+        },
         { makeActive: body?.makeActive === true },
       );
       cache = { state: null, at: 0 };
@@ -346,6 +412,14 @@ async function handler(req, res) {
       );
       cache = { state: null, at: 0 };
       return send(res, 200, { ok: true, account, ms: result.ms });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/account/region') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      if (typeof body?.uid !== 'string') return send(res, 400, { ok: false, error: 'uid required' });
+      const account = store.setRegion(body.uid, body?.region);
+      cache = { state: null, at: 0 };
+      return send(res, 200, { ok: true, account });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/account/label') {

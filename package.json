@@ -1,6 +1,6 @@
 {
   "name": "dsh-hub",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "DSH Hub：在 DSH 侧栏里管理 WorkBuddy 反代账号 —— 多账号库、一键切换、积分与消耗对账，服务进程内直连，不占端口。",
   "type": "module",
   "main": "lib/index.js",

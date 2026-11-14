@@ -50,6 +50,9 @@ export function setHostRequire(fn) {
 
 const h = (...args) => getReact().createElement(...args);
 
+/** 构建指纹：每次 build 重写，用来判断浏览器是否加载了新 bundle。 */
+const BUILD_STAMP = "rmwgaelg7";
+
 function useHook(name, ...args) {
   return getReact()[name](...args);
 }
@@ -141,11 +144,23 @@ export function HubPage(props) {
     onScan() {
       return store.run('扫描中', () => actions.scanLogin());
     },
-    onPaste(token, makeActive) {
-      return store.run('导入中', () => actions.pasteToken(token, makeActive));
+    onPaste(token, makeActive, region) {
+      return store.run('导入中', () => actions.pasteToken(token, makeActive, { region }));
     },
-    onStartQr() {
-      return store.run('生成二维码', () => actions.startQr()).catch((error) => {
+    onCodebuddyStatus() {
+      return actions.codebuddyStatus().catch(() => ({ codebuddy: { available: false, reason: '请求失败' } }));
+    },
+    onImportCodebuddy(region, makeActive) {
+      return store.run('读取 CodeBuddy', () => actions.importCodebuddy(region, makeActive)).then((result) => {
+        if (result !== null && typeof store.refresh === 'function') store.refresh();
+        return result;
+      });
+    },
+    onSetRegion(uid, region) {
+      return store.run('修改区域', () => actions.setRegion(uid, region));
+    },
+    onStartQr(region) {
+      return store.run('生成二维码', () => actions.startQr(region)).catch((error) => {
         setNotice('生成二维码失败：' + (error && error.message ? error.message : String(error)));
         return null;
       });
@@ -173,6 +188,10 @@ export function HubPage(props) {
     onPaste: handlers.onPaste,
     onStartQr: handlers.onStartQr,
     onPollQr: handlers.onPollQr,
+    onSetRegion: handlers.onSetRegion,
+    onCodebuddyStatus: handlers.onCodebuddyStatus,
+    onImportCodebuddy: handlers.onImportCodebuddy,
+    regions: state === null ? [] : state.regions,
   };
   const lowCredit = state !== null && state.alarm ? state.alarm.lowCredit : 50;
 
@@ -183,6 +202,7 @@ export function HubPage(props) {
       'div',
       { className: 'wbh-head' },
       h('h2', null, 'DSH Hub'),
+      h('span', { className: 'wbh-pill', title: '构建指纹' }, BUILD_STAMP),
       state === null
         ? null
         : h('span', { className: 'wbh-pill ' + (state.proxy.health.up ? 'ok' : 'bad') }, '反代 ' + (state.proxy.health.up ? '在线' : '离线')),

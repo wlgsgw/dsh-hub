@@ -55,6 +55,24 @@ function GroupRow(props) {
   );
 }
 
+/** 区域列表：优先用服务端下发的，缺失时用内置默认（保证按钮一定出现）。 */
+export function regionList(regions) {
+  return Array.isArray(regions) && regions.length > 0
+    ? regions
+    : [
+        { id: 'cn', label: '中国大陆' },
+        { id: 'intl', label: '国际版 WorkBuddy' },
+        { id: 'global', label: 'CodeBuddy 全球站' },
+      ];
+}
+
+/** 区域徽标文案。 */
+export function REGION_LABEL(region) {
+  if (region === 'intl') return '国际版';
+  if (region === 'global') return '全球站';
+  return '国内版';
+}
+
 export function AccountCard(props) {
   const account = props.account;
   const credits = account.credits;
@@ -66,6 +84,7 @@ export function AccountCard(props) {
     h(
       'div',
       { className: 'wbh-card-head' },
+      h(Pill, { tone: account.region === 'cn' ? '' : 'info' }, REGION_LABEL(account.region)),
       h('b', null, account.label || account.nickname || String(account.uid).slice(0, 8)),
       account.active ? h(Pill, { tone: 'ok' }, '当前反代账号') : null,
       account.broken ? h(Pill, { tone: 'bad' }, 'token 过期') : null,
@@ -113,12 +132,80 @@ export function AccountCard(props) {
  * 扫码登录卡片：微信扫码 → 自动入库 → 可选直接设为当前反代账号。
  * 二维码由 hub 后端渲染成 data URL，本组件只负责显示与轮询。
  */
+/**
+ * 从 CodeBuddy（国际版客户端）直接读登录态，不需要扫码。
+ * 状态由 /api/login/codebuddy/status 提供；导入时后端解密 state.vscdb。
+ */
+export function CodebuddyCard(props) {
+  const React = getReact();
+  const [status, setStatus] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const [message, setMessage] = React.useState('');
+  const [makeActive, setMakeActive] = React.useState(true);
+
+  const probe = () => {
+    props
+      .onCodebuddyStatus()
+      .then((result) => { if (result !== null) setStatus(result.codebuddy ?? result); })
+      .catch(() => setStatus({ available: false, reason: '无法读取 CodeBuddy 状态' }));
+  };
+
+  React.useEffect(() => { probe(); }, []);
+
+  const doImport = () => {
+    setBusy(true);
+    setMessage('');
+    props
+      .onImportCodebuddy('global', makeActive)
+      .then((result) => {
+        if (result === null) return;
+        const name = result.account?.label || result.account?.nickname || result.account?.uid;
+        const ok = result.probe?.ok === true;
+        setMessage(
+          '已导入 ' + name + (ok ? '（探针通过，剩余 ' + Number(result.probe.left ?? 0).toFixed(2) + ' 积分）' : '（探针未通过：' + (result.probe?.error ?? '未知') + '）') +
+          (result.upstream?.ok ? '，反代已切到 ' + result.upstream.baseURL : ''),
+        );
+      })
+      .catch((error) => setMessage('导入失败：' + (error && error.message ? error.message : String(error))))
+      .finally(() => setBusy(false));
+  };
+
+  const available = status !== null && status.available === true;
+  return h(
+    'div',
+    { className: 'wbh-qr-card' },
+    h('div', { className: 'wbh-qr-head' },
+      h('b', null, '从 CodeBuddy 读取国际版账号'),
+      h('span', { className: 'wbh-meta' }, '直接读本地客户端已登录的账号，不用扫码')),
+    status === null
+      ? h('div', { className: 'wbh-note' }, '检测中…')
+      : available
+        ? h('div', { className: 'wbh-note' },
+            '已找到：' + (status.nickname || status.uid) + '（' + (status.domain || '国际版') + '）')
+        : h('div', { className: 'wbh-note' }, '不可用：' + (status.reason || '请在 CodeBuddy 客户端登录后再试')),
+    message.length > 0 ? h('div', { className: 'wbh-note' }, message) : null,
+    h('div', { className: 'wbh-row' },
+      h('button', { className: 'wbh-btn primary', disabled: busy || !available || props.busy === true, onClick: doImport },
+        busy ? '读取中…' : '读取并保存'),
+      h('button', { className: 'wbh-btn', disabled: busy, onClick: probe }, '重新检测'),
+      h('label', { className: 'wbh-note' },
+        h('input', { type: 'checkbox', checked: makeActive, onChange: (event) => setMakeActive(event.target.checked === true) }),
+        ' 保存后立即设为当前反代账号')),
+    h('div', { className: 'wbh-note' },
+      '只读 CodeBuddy 的本地登录状态（AES-GCM 解密 + DPAPI 取密钥），不改动客户端本身。'),
+  );
+}
+
 export function QrLoginCard(props) {
   const React = getReact();
   const [qr, setQr] = React.useState(null);
   const [status, setStatus] = React.useState('idle');
   const [message, setMessage] = React.useState('');
   const [makeActive, setMakeActive] = React.useState(true);
+  const [region, setRegion] = React.useState(props.defaultRegion || 'cn');
+  const regionRef = React.useRef(region);
+
+  regionRef.current = region;
   const timerRef = React.useRef(null);
   const stateRef = React.useRef({ makeActive });
 
@@ -138,7 +225,7 @@ export function QrLoginCard(props) {
     setStatus('loading');
     setMessage('');
     props
-      .onStartQr()
+      .onStartQr(regionRef.current)
       .then((result) => {
         if (result === null) return;
         setQr(result);
@@ -189,6 +276,17 @@ export function QrLoginCard(props) {
     h('div', { className: 'wbh-qr-head' },
       h('b', null, '扫码添加账号'),
       h('span', { className: 'wbh-meta' }, '微信扫码授权，自动保存到 hub')),
+    h('div', { className: 'wbh-row' },
+      h('span', { className: 'wbh-meta' }, '区域'),
+      ...regionList(props.regions).map((item) =>
+        h('button', {
+          key: item.id,
+          className: 'wbh-btn' + (region === item.id ? ' primary' : ''),
+          onClick: () => setRegion(item.id),
+        }, item.label))),
+    region === 'cn'
+      ? null
+      : h('div', { className: 'wbh-note' }, '国际版与国内版账号、积分互不通用：扫码后在 ' + (region === 'intl' ? 'www.workbuddy.ai' : 'www.codebuddy.ai') + ' 侧使用。'),
     qr === null
       ? h('div', { className: 'wbh-qr-placeholder' }, status === 'loading' ? '正在生成二维码…' : '点下面的按钮获取二维码')
       : h('img', { className: 'wbh-qr-img', src: qr.qrDataUrl, alt: '微信扫码登录二维码', width: 200, height: 200 }),
@@ -212,8 +310,15 @@ export function AccountsTab(props) {
   return h(
     'div',
     null,
+    h(CodebuddyCard, {
+      busy: props.busy,
+      onCodebuddyStatus: props.onCodebuddyStatus,
+      onImportCodebuddy: props.onImportCodebuddy,
+    }),
     h(QrLoginCard, {
       busy: props.busy,
+      regions: props.state.regions,
+      defaultRegion: props.defaultRegion,
       onStartQr: props.onStartQr,
       onPollQr: props.onPollQr,
     }),
@@ -231,6 +336,7 @@ export function AccountsTab(props) {
               onSwitch: props.onSwitch,
               onRefresh: props.onRefresh,
               onRemove: props.onRemove,
+              onSetRegion: props.onSetRegion,
             }),
           ),
         ),
@@ -383,6 +489,7 @@ export function UsageTab(props) {
 
 export function LoginTab(props) {
   const refs = getReact().useRef(null);
+  const [pasteRegion, setPasteRegion] = getReact().useState('cn');
   const activeRef = getReact().useRef(null);
   const pastedRef = getReact().useRef(null);
   void refs;
@@ -394,6 +501,14 @@ export function LoginTab(props) {
     h('div', { className: 'wbh-row' },
       h('button', { className: 'wbh-btn primary', disabled: busy, onClick: props.onScan }, busy ? '处理中…' : '扫描当前登录')),
     h('div', { className: 'wbh-note', style: { marginTop: 16 } }, 'L1 · 粘贴 token（JWT 或 Bearer …）'),
+    h('div', { className: 'wbh-row' },
+      h('span', { className: 'wbh-meta' }, '区域'),
+      ...regionList(props.regions).map((item) =>
+        h('button', {
+          key: item.id,
+          className: 'wbh-btn' + (pasteRegion === item.id ? ' primary' : ''),
+          onClick: () => setPasteRegion(item.id),
+        }, item.label))),
     h('textarea', { className: 'wbh-textarea', ref: pastedRef, placeholder: 'eyJhbGciOi... 或 Bearer eyJhbGciOi...' }),
     h('div', { className: 'wbh-row' },
       h('button', {
@@ -403,7 +518,7 @@ export function LoginTab(props) {
           const value = pastedRef.current ? String(pastedRef.current.value).trim() : '';
           if (value.length === 0) return;
           pastedRef.current.value = '';
-          props.onPaste(value, activeRef.current ? activeRef.current.checked === true : false);
+          props.onPaste(value, activeRef.current ? activeRef.current.checked === true : false, pasteRegion);
         },
       }, '导入'),
       h('label', { className: 'wbh-note' }, h('input', { type: 'checkbox', ref: activeRef }), ' 同时设为反代账号')),

@@ -84,6 +84,43 @@ async function probe(proxy, { account, timeoutMs = 60000 } = {}) {
  * @param {{uid:string, token:string, exp:number, nickname?:string, type?:string}} options.account
  * @param {(entry:object)=>void} [options.log]
  */
+/** 反代 direct 通道应按区域走：CN → copilot.tencent.com，海外 → www.workbuddy.ai。 */
+const REGION_UPSTREAM = {
+  cn: 'https://copilot.tencent.com',
+  intl: 'https://www.workbuddy.ai',
+  global: 'https://www.codebuddy.ai',
+};
+
+/**
+ * 把反代的 direct.baseURL 切到该账号所属区域。
+ * 失败不抛：账号切换本身已经完成，上游没切过去只影响出网，不该把切换回滚掉。
+ */
+export async function alignUpstream(proxy, region, log = () => {}) {
+  const target = REGION_UPSTREAM[region] ?? REGION_UPSTREAM.cn;
+  try {
+    const response = await fetch(proxy.baseURL.replace(/\/+$/u, '') + '/admin/direct-upstream', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': proxy.clientToken ?? '',
+      },
+      body: JSON.stringify({ baseURL: target }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (response.ok) {
+      const body = await response.json().catch(() => ({}));
+      log({ route: 'align-upstream', region, baseURL: body.baseURL ?? target, ok: true });
+      return { ok: true, baseURL: body.baseURL ?? target };
+    }
+    const detail = await response.text().catch(() => '');
+    log({ route: 'align-upstream', region, status: response.status, detail: detail.slice(0, 200) });
+    return { ok: false, status: response.status, detail: detail.slice(0, 200) };
+  } catch (error) {
+    log({ route: 'align-upstream', region, error: String(error?.message ?? error) });
+    return { ok: false, error: String(error?.message ?? error) };
+  }
+}
+
 export async function switchAccount({ proxy, accountSnapshot, account, dryRun = false, log = () => {} }) {
   if (dryRun) {
     const card = await probe(proxy, { account });

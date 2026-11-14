@@ -136,10 +136,18 @@ export function normalizeState(raw) {
   const daily = Array.isArray(usage.daily) ? usage.daily : [];
   const sources = usage.sources !== null && typeof usage.sources === 'object' ? usage.sources : {};
   const today = usage.today !== null && typeof usage.today === 'object' ? usage.today : {};
+  const regions = Array.isArray(source.regions) ? source.regions : [];
+  const regionCounts =
+    source.regionCounts !== null && typeof source.regionCounts === 'object' ? source.regionCounts : {};
   const next = {
     ...source,
     at: Number(source.at) || Date.now(),
-    accounts,
+    accounts: accounts.map((account) => ({
+      ...account,
+      region: typeof account.region === 'string' && account.region.length > 0 ? account.region : 'cn',
+    })),
+    regions,
+    regionCounts,
     activeUid: source.activeUid ?? null,
     proxy: {
       ...proxy,
@@ -280,9 +288,12 @@ export const actions = {
   removeAccount: (uid, opts = {}) => api('/api/account/remove', { uid }, opts),
   labelAccount: (uid, label, opts = {}) => api('/api/account/label', { uid, label }, opts),
   scanLogin: (opts = {}) => api('/api/login/scan', {}, opts),
-  startQr: (opts = {}) => api('/api/login/qr/start', {}, opts),
+  startQr: (region, opts = {}) => api('/api/login/qr/start', { region }, opts),
   pollQr: (stateToken, makeActive, opts = {}) => api('/api/login/qr/poll', { stateToken, makeActive: makeActive === true }, opts),
-  pasteToken: (token, makeActive, opts = {}) => api('/api/login/token', { token, makeActive: makeActive === true }, opts),
+  setRegion: (uid, region, opts = {}) => api('/api/account/region', { uid, region }, opts),
+  codebuddyStatus: (opts = {}) => api('/api/login/codebuddy/status', undefined, opts),
+  importCodebuddy: (region, makeActive, opts = {}) => api('/api/login/codebuddy', { region, makeActive: makeActive === true }, opts),
+  pasteToken: (token, makeActive, opts = {}) => api('/api/login/token', { token, makeActive: makeActive === true, region: opts.region }, opts),
 };
 
 /** 轮询开关的键名：与旧 SSR 面板一致，缓存 30 秒页面可见性即可。 */

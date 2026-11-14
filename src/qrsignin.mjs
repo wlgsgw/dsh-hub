@@ -21,10 +21,17 @@
 const ONEID_API = 'https://api.account.tencent.com';
 const WX_QR = 'https://open.weixin.qq.com/connect/qrcode';
 const WX_POLL = 'https://lp.open.weixin.qq.com/connect/l/qrconnect';
-const WB_BASE = 'https://www.workbuddy.cn';
-const WB_REALM = WB_BASE + '/auth-v2/realms/copilot';
-const WB_LOGIN_CALLBACK = WB_BASE + '/login/signin-callback';
 const ONEID_CALLBACK = 'https://account.tencent.com/idp/social-callback.html';
+
+/** 区域 → WorkBuddy realm 基址。CN 与海外版路径完全一致，只是 host 不同。 */
+function realmOf(region) {
+  const base = region === 'intl'
+    ? 'https://www.workbuddy.ai'
+    : region === 'global'
+      ? 'https://www.codebuddy.ai'
+      : 'https://www.workbuddy.cn';
+  return { base, realm: base + '/auth-v2/realms/copilot', callback: base + '/login/signin-callback' };
+}
 
 /** 已发起的扫码会话：state_token → 进度。只放内存，进程重启即失效（会话本身也只有几分钟）。 */
 const sessions = new Map();
@@ -47,8 +54,9 @@ async function readJson(response) {
 }
 
 /** 步骤 1+2+3：拿 state_token → authorize_url → uuid → 二维码 JPEG。 */
-export async function startQrSignin({ timeoutMs = 20000 } = {}) {
+export async function startQrSignin({ region = 'cn', timeoutMs = 20000 } = {}) {
   sweep();
+  const zone = realmOf(region);
   const started = await fetch(ONEID_API + '/authz/v1/authn/social/wechat/login', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -73,8 +81,9 @@ export async function startQrSignin({ timeoutMs = 20000 } = {}) {
   const bytes = Buffer.from(await image.arrayBuffer());
   const mime = image.headers.get('content-type') ?? 'image/jpeg';
 
-  sessions.set(begin.state_token, { uuid, at: Date.now(), stage: 'waiting' });
+  sessions.set(begin.state_token, { uuid, at: Date.now(), stage: 'waiting', region });
   return {
+    region,
     stateToken: begin.state_token,
     uuid,
     appId: begin.app_id ?? '',
@@ -105,7 +114,7 @@ export async function pollQrSignin({ stateToken, timeoutMs = 30000 } = {}) {
   if (code.length === 0) return { status: 'waiting' };
 
   session.stage = 'exchanging';
-  const result = await completeSignin({ stateToken, wxCode: code, timeoutMs });
+  const result = await completeSignin({ stateToken, wxCode: code, region: session.region ?? 'cn', timeoutMs });
   sessions.delete(stateToken);
   return result;
 }
@@ -113,7 +122,8 @@ export async function pollQrSignin({ stateToken, timeoutMs = 30000 } = {}) {
 /**
  * 步骤 5+6+7：微信 code → OneID callback → WorkBuddy signin/verify → finalize → access_token。
  */
-export async function completeSignin({ stateToken, wxCode, timeoutMs = 20000 }) {
+export async function completeSignin({ stateToken, wxCode, region = 'cn', timeoutMs = 20000 }) {
+  const zone = realmOf(region);
   // 5. OneID 换一次性 code
   const exchanged = await fetch(ONEID_API + '/authz/v1/authn/social/wechat/callback', {
     method: 'POST',
@@ -132,7 +142,7 @@ export async function completeSignin({ stateToken, wxCode, timeoutMs = 20000 }) 
 
   // 6. WorkBuddy 用 code 换 ticket
   const verifyUrl =
-    WB_REALM + '/signin/verify?session_state=' + encodeURIComponent(oneId.session_state ?? stateToken) +
+    zone.realm + '/signin/verify?session_state=' + encodeURIComponent(oneId.session_state ?? stateToken) +
     '&type=' + encodeURIComponent(oneId.type ?? 'oneid') +
     '&code=' + encodeURIComponent(handoffCode);
   const verified = await fetch(verifyUrl, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs) });
@@ -144,7 +154,7 @@ export async function completeSignin({ stateToken, wxCode, timeoutMs = 20000 }) 
 
   // 7. ticket 换 access_token
   const finalizeUrl =
-    WB_REALM + '/signin/finalize?ticket=' + encodeURIComponent(verifyBody.ticket) +
+    zone.realm + '/signin/finalize?ticket=' + encodeURIComponent(verifyBody.ticket) +
     '&response_type=token&session_state=' + encodeURIComponent(verifyBody.session_state ?? oneId.session_state ?? stateToken);
   const finalized = await fetch(finalizeUrl, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs) });
   const finalBody = await readJson(finalized);
@@ -156,6 +166,7 @@ export async function completeSignin({ stateToken, wxCode, timeoutMs = 20000 }) 
 
   return {
     status: 'ready',
+    region,
     token: accessToken,
     refreshToken: typeof finalBody.refresh_token === 'string' ? finalBody.refresh_token : '',
     expiresIn: Number(finalBody.expires_in ?? 0) || null,

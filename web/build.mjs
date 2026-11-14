@@ -188,7 +188,18 @@ const RUNTIME = [
   '  globalThis.__wbhRequire = __wbhRequire;',
 ].join('\n');
 
+/** 每次构建都改写 index.js 的 BUILD_STAMP，让页面能看出加载的是哪一版。 */
+async function stampBuild() {
+  const entry = join(HERE, 'index.js');
+  const text = await readFile(entry, 'utf8');
+  const next = 'r' + Date.now().toString(36);
+  const updated = text.replace(/const BUILD_STAMP = "[^"]*";/, 'const BUILD_STAMP = "' + next + '";');
+  if (updated !== text) await writeFile(entry, updated, 'utf8');
+  return next;
+}
+
 async function bundle() {
+  await stampBuild();
   const cssBytes = await syncCss();
   const parts = [];
   // 先登记模块工厂，再立即执行（等价于旧 dist/client.js 的顺次 IIFE）
