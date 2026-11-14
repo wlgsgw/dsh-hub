@@ -18,6 +18,7 @@
     "dist",
     "locale",
     "docs",
+    "scripts",
     "icon.svg",
     "dsh-hub.json.example",
     "cordis.patch.yml",
