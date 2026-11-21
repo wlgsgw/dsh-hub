@@ -51,7 +51,7 @@ export function setHostRequire(fn) {
 const h = (...args) => getReact().createElement(...args);
 
 /** 构建指纹：每次 build 重写，用来判断浏览器是否加载了新 bundle。 */
-const BUILD_STAMP = "rmwgaelg7";
+const BUILD_STAMP = "rmwq1c8kz";
 
 function useHook(name, ...args) {
   return getReact()[name](...args);

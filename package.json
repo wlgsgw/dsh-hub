@@ -58,11 +58,20 @@
     },
     "compatibility": {
       "dsh": ">=0.2.1-rc.1",
+      "engines": {
+        "dsh": ">=0.2.1-rc.1 <1.0.0"
+      },
+      "platforms": [
+        "win32-x64",
+        "linux-x64",
+        "darwin-arm64",
+        "darwin-x64"
+      ],
       "profiles": [
         "desktop",
         "web"
       ],
-      "notes": "宿主半边只用 ctx.effect + webServer.register(kind: 'prefix')；客户端 bundle 只 require('react') 并走 ctx.slots，因此不依赖 client-runtime / connection / locale / ui-settings。"
+      "notes": "宿主半边只用 ctx.effect + webServer.register(kind: 'prefix')；客户端 bundle 只 require('react') 并走 ctx.slots，因此不依赖 client-runtime / connection / locale / ui-settings。所有路径用 ~ 展开或相对包根解析，不含任何用户绝对路径，可在任意 profile 目录安装。mac/linux 上 L0 内存扫描（scan-token.ps1）不可用，改用扫码/粘贴 token。"
     }
   }
 }

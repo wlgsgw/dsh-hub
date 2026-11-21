@@ -5,7 +5,7 @@
  * "拿数据 + 轮询 + 错误态"；React 由调用方用 setReact() 注入，因此本文件在 node
  * 下可以直接 import 做单测（不需要 React，也不碰 DOM）。
  *
- * 端点（全部同源，经宿主 /dsh-hub 前缀代理到 127.0.0.1:8788，hub token 留在宿主侧）：
+ * 端点（全部同源，经宿主 /dsh-hub 前缀路由直连宿主进程内的服务，不监听任何端口；hub token 留在宿主侧）：
  *   GET  /api/state            聚合状态
  *   POST /api/switch           { uid, dryRun? }
  *   POST /api/refresh          { uid } | { all: true }

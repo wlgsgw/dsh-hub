@@ -26,8 +26,18 @@ export function codebuddyHome() {
   return process.env.CODEBUDDY_HOME ?? join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'CodeBuddy');
 }
 
+/** 当前平台是否能走 CodeBuddy 本地态读取（DPAPI + PowerShell 均为 Windows 专属）。 */
+export function codebuddySupported() {
+  if (process.platform !== 'win32') {
+    return { supported: false, reason: 'CodeBuddy 本地态读取依赖 Windows DPAPI，当前平台 ' + process.platform + ' 不支持；请用扫码登录或粘贴 token' };
+  }
+  return { supported: true };
+}
+
 /** 用 DPAPI 解出 os_crypt 的 AES 密钥（只在 Windows 有意义）。 */
 function osCryptKey(home) {
+  const platformCheck = codebuddySupported();
+  if (!platformCheck.supported) throw new Error(platformCheck.reason);
   const localState = join(home, 'Local State');
   if (!existsSync(localState)) throw new Error('CodeBuddy Local State 不存在：' + localState);
   const parsed = JSON.parse(readFileSync(localState, 'utf8'));
@@ -78,8 +88,14 @@ export function readCodebuddySession({ home = codebuddyHome() } = {}) {
   const dbPath = join(home, 'User', 'globalStorage', 'state.vscdb');
   if (!existsSync(dbPath)) throw new Error('CodeBuddy state.vscdb 不存在：' + dbPath);
 
-  // node:sqlite 在 Node 22 可用；通过动态 import 避免旧的运行时直接崩。
-  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
+  // node:sqlite 在 Node 22+ 可用；旧运行时同步 require 会抛 ERR_MODULE_NOT_FOUND，
+  // 这里捕获后给明确提示，让上层 codebuddyStatus() 能返回 unavailable 而不是炸掉进程。
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = createRequire(import.meta.url)('node:sqlite'));
+  } catch (error) {
+    throw new Error('读取 CodeBuddy 需要 Node 22+ 的 node:sqlite，当前运行时不支持：' + String(error?.message ?? error));
+  }
   const db = new DatabaseSync(dbPath, { readOnly: true });
   let row;
   try {
@@ -119,6 +135,8 @@ export function readCodebuddySession({ home = codebuddyHome() } = {}) {
 
 /** 只报状态不抛错，给面板做可用性探测。 */
 export function codebuddyStatus() {
+  const platformCheck = codebuddySupported();
+  if (!platformCheck.supported) return { available: false, reason: platformCheck.reason };
   const home = codebuddyHome();
   const dbPath = join(home, 'User', 'globalStorage', 'state.vscdb');
   if (!existsSync(dbPath)) return { available: false, reason: 'CodeBuddy 未安装或没登录过', path: dbPath };

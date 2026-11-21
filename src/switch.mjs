@@ -11,6 +11,7 @@
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { inferRegion } from './regions.mjs';
 
 function readJson(file) {
   if (!existsSync(file)) return null;
@@ -50,6 +51,25 @@ function restore(file, previous) {
   atomicWrite(file, previous);
 }
 
+/**
+ * 读反代当前的出网点（DirectUpstream 的 credit.baseURL），失败返回 null。
+ * 回滚 token 时必须把它一并还原：只回滚 token 不回滚 baseURL，
+ * 就会留下「global 出网点 + CN token」的组合，之后每条请求都是 401。
+ */
+export async function readUpstreamBaseURL(proxy) {
+  try {
+    const response = await fetch(proxy.baseURL.replace(/\/+$/u, '') + '/healthz', {
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!response.ok) return null;
+    const body = await response.json().catch(() => ({}));
+    const baseURL = body?.credit?.baseURL ?? body?.direct?.baseURL ?? null;
+    return typeof baseURL === 'string' && baseURL.length > 0 ? baseURL : null;
+  } catch {
+    return null;
+  }
+}
+
 async function probe(proxy, { account, timeoutMs = 60000 } = {}) {
   // account != null => dry run: test that stored token without touching token.json.
   // Requires the proxy's optional hub bridge (x-wb-hub-token-override); without it the
@@ -67,8 +87,13 @@ async function probe(proxy, { account, timeoutMs = 60000 } = {}) {
     method: 'POST',
     headers,
     body: JSON.stringify({
-      model: proxy.probeModel ?? 'deepseek-flash',
+      // 国际版/全球站不认 deepseek-v4-flash，探针必须用 hy4，否则 400 → 反代 fallback → 402 误判回滚。
+      model: proxy.probeModel ?? 'hy4',
       max_tokens: 8,
+      // 全球站（codebuddy.ai）要求首条必须是 system，否则 400 code 11128 'first message is not system prompt'，
+      // 探针必然失败 → 误判切换失败 → 回滚 token（baseURL 不回滚）→ 留下 global 出网点 + CN token 的必 401 状态。
+      // 顶层 system 由反代转成 messages[0]（Anthropic 风格），hy4 保持不动。
+      system: 'You are a helpful assistant.',
       messages: [{ role: 'user', content: 'reply: PONG' }],
     }),
     signal: AbortSignal.timeout(timeoutMs),
@@ -127,6 +152,11 @@ export async function switchAccount({ proxy, accountSnapshot, account, dryRun = 
     log({ route: 'switch', step: 'dry-run', uid: account.uid, ok: card.ok, status: card.status });
     return { ok: card.ok, uid: account.uid, verified: card.ok, dryRun: true, detail: card.detail };
   }
+  // 先记下当前出网点，再动任何东西：后面 switchAccount 会 align 到新区域，
+  // 一旦探针失败必须能把它指回原区域（见下方 probe-failed 分支）。
+  const previousUpstream = await readUpstreamBaseURL(proxy);
+  const previousRegion = previousUpstream === null ? null : inferRegion({ baseURL: previousUpstream });
+
   const tokenFile = readTokenFile(proxy.pluginDir);
   const snapshotFile = accountSnapshot;
   const previousToken = existsSync(tokenFile) ? readFileSync(tokenFile, 'utf8') : null;
@@ -143,6 +173,8 @@ export async function switchAccount({ proxy, accountSnapshot, account, dryRun = 
     sub: account.uid,
     scannedAt: new Date().toISOString(),
     via: 'wb-hub',
+    // 显式选中的账号：告诉反代不要再拿 WorkBuddy 客户端的 uid 来校验/覆盖这条记录。
+    pinned: true,
   };
 
   const snapshot = readJson(snapshotFile) ?? { primary: {} };
@@ -175,6 +207,11 @@ export async function switchAccount({ proxy, accountSnapshot, account, dryRun = 
     throw error;
   }
 
+  // 先把反代出网点对齐到该账号所属区域，再探针。
+  // 顺序反了的话，探针会把 codebuddy.ai 的 token 发到 copilot.tencent.com，
+  // 报 Insufficient Balance，然后整个切换被误判为失败而回滚。
+  const alignResult = await alignUpstream(proxy, account.region ?? 'cn', log);
+
   // Verify: the proxy reloads token.json per request, so a 200 here proves the new token
   // works end to end. A dead token is normally caught before we get here (upstream.probeToken),
   // so a failure at this point means the account or the file is broken -> roll back.
@@ -189,8 +226,36 @@ export async function switchAccount({ proxy, accountSnapshot, account, dryRun = 
   if (verified !== null && !verified.ok) {
     restore(tokenFile, previousToken);
     restore(snapshotFile, previousSnap);
+    // 上游必须一起回滚：token 已经还原成旧账号，出网点却还停在新区域的话，
+    // 旧 token 会被发到别的大陆，整条链路立刻变成 401（实测连续 95 条）。
+    let upstreamRestored = null;
+    if (previousRegion === null) {
+      log({
+        route: 'switch',
+        step: 'upstream-restored',
+        uid: account.uid,
+        region: null,
+        baseURL: null,
+        ok: false,
+        skipped: '切换前读不到原出网点（/healthz 不可用）',
+      });
+    } else {
+      const rollback = await alignUpstream(proxy, previousRegion, log);
+      upstreamRestored = { region: previousRegion, baseURL: previousUpstream, ok: rollback.ok };
+      log({
+        route: 'switch',
+        step: 'upstream-restored',
+        uid: account.uid,
+        region: previousRegion,
+        baseURL: previousUpstream,
+        ok: rollback.ok,
+      });
+    }
     log({ route: 'switch', step: 'probe-failed', uid: account.uid, status: verified.status, detail: verified.detail });
-    throw new Error(`切换后探针失败（${verified.status}），已回滚：${verified.detail}`);
+    const upstreamNote = upstreamRestored === null
+      ? '上游未能确认回滚（切换前 /healthz 不可读）'
+      : `上游已回滚到 ${upstreamRestored.region}${upstreamRestored.ok ? '' : '（回滚请求未成功，请手动确认）'}`;
+    throw new Error(`切换后探针失败（${verified.status}），已回滚：${verified.detail}；${upstreamNote}`);
   }
   if (verified === null) {
     // Proxy down is not a switch failure: the files are consistent, it will pick them up on start.
@@ -199,7 +264,7 @@ export async function switchAccount({ proxy, accountSnapshot, account, dryRun = 
     log({ route: 'switch', step: 'verified', uid: account.uid });
   }
 
-  return { ok: true, uid: account.uid, verified: verified?.ok ?? null, proxyError: verifyError };
+  return { ok: true, uid: account.uid, verified: verified?.ok ?? null, proxyError: verifyError, upstream: alignResult };
 }
 
 /** The proxy's tokenFile lives under its config.json (direct.tokenFile) or defaults to <plugin>/logs/token.json. */

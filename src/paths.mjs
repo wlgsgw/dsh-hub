@@ -22,9 +22,15 @@ export function readConfig(file = process.env.WB_HUB_CONFIG || join(ROOT, 'dsh-h
   const candidate = existsSync(file) ? file : existsSync(join(ROOT, 'dsh-hub.json.example')) ? join(ROOT, 'dsh-hub.json.example') : file;
   const raw = existsSync(candidate) ? JSON.parse(readFileSync(candidate, 'utf8')) : {};
   const home = expandHome(raw.home ?? '~/.dsh/wb-hub');
-  const proxyDir = isAbsolute(raw.proxy?.pluginDir ?? '')
-    ? raw.proxy.pluginDir
-    : resolve(ROOT, raw.proxy?.pluginDir ?? '~/.dsh/wb-proxy');
+  // 跨用户兼容：绝对路径原样用；~ 开头先展开 home；相对路径相对包根解析。
+  // 这样 ~/.dsh/wb-proxy 与 ./relative 都能在不同用户机器上正确落点，
+  // 不会因为包被装到另一个 profile 而指错目录。
+  const rawProxyDir = raw.proxy?.pluginDir ?? '~/.dsh/wb-proxy';
+  const proxyDir = isAbsolute(rawProxyDir)
+    ? rawProxyDir
+    : rawProxyDir.startsWith('~')
+      ? expandHome(rawProxyDir)
+      : resolve(ROOT, rawProxyDir);
   return {
     ...raw,
     configFile: candidate,

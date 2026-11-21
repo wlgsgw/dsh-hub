@@ -60,6 +60,14 @@ th { color: var(--dim); font-weight: 600; }
 .legend em::before { content: ""; width: 8px; height: 8px; border-radius: 2px; background: var(--accent); }
 .legend em.cream::before { background: var(--warn); }
 .note { color: var(--dim); font-size: 12px; margin-top: 8px; }
+.chain { margin-top: 8px; padding: 10px 12px; border-radius: 10px; background: var(--card-2);
+  border: 1px solid var(--line); font-size: 12.5px; line-height: 1.7; word-break: break-all; }
+.chain b { color: var(--accent); font-weight: 650; }
+.chain.bad { border-color: var(--bad); box-shadow: 0 0 0 1px var(--bad) inset; }
+.chain.bad b { color: var(--bad); }
+.chain .warn { color: var(--bad); display: block; margin-top: 4px; font-weight: 600; }
+.account.dry { border-color: var(--bad); }
+.account .meta.dry { color: var(--bad); }
 .err { color: var(--bad); font-size: 12.5px; margin-top: 8px; white-space: pre-wrap; }
 .ok { color: var(--ok); }
 .hidden { display: none !important; }
@@ -102,6 +110,13 @@ const PANEL_SCRIPT = [
   "      bar.append(fill);",
   "      card.append(bar);",
   "      card.append(el('div', 'meta', '套餐 ' + (credits.planName || '—') + ' · 已用 ' + fmt(credits.used)));",
+  "      const brokeLeft = Number(credits.left) <= 0;",
+  "      if (brokeLeft) { card.classList.add('dry'); card.append(el('div', 'meta dry', '积分为 0：切换过去只能走 hy3（免费）或直接报额度不足')); }",
+  "      const accountRegion = account.region || 'cn';",
+  "      const accountRouting = accountRegion === 'cn'",
+  "        ? 'deepseek-flash→deepseek-v4-flash · deepseek-v4-pro→deepseek-v4-pro · hy4→hy4 · hy3→hy3'",
+  "        : 'deepseek-flash→hy4 · deepseek-v4-pro→hy4 · hy4→hy4 · hy3→hy3';",
+  "      card.append(el('div', 'meta' + (brokeLeft ? ' dry' : ''), '该号额度：' + accountRouting));",
   "    } else {",
   "      card.append(el('div', 'meta', '积分未知（点刷新）'));",
   "    }",
@@ -125,6 +140,30 @@ const PANEL_SCRIPT = [
   "    card.append(actions);",
   "    host.append(card);",
   "  }",
+  "}",
+  "function renderChain(state) {",
+  "  const host = document.getElementById('chain');",
+  "  host.replaceChildren();",
+  "  const proxy = state.proxy || {};",
+  "  const alive = Boolean(state.activeUid);",
+  "  const regionShort = (proxy.routingRegion || proxy.accountRegion || '—').toUpperCase();",
+  "  const routing = (proxy.modelRouting || []).map((item) => item.id + '→' + (item.upstreamModel || '不可用') + (item.available ? '' : '（不可用）')).join(' · ');",
+  "  const who = alive ? (proxy.accountNickname || '—') + '(' + (proxy.accountUidShort || '—') + ')' : '无当前账号';",
+  "  const line = el('div', 'chain');",
+  "  line.append(el('b', '', '当前账号: '), document.createTextNode(who));",
+  "  line.append(document.createTextNode(' · 区域: '));",
+  "  line.append(el('b', '', regionShort));",
+  "  line.append(document.createTextNode(' · 出网点: '));",
+  "  line.append(el('b', '', proxy.upstreamBaseURL || '—'));",
+  "  line.append(document.createTextNode(' · 计费模型: '));",
+  "  line.append(el('b', '', routing || '—'));",
+  "  if (proxy.routingRegionKnown === false && alive) line.append(el('div', 'note', '(出网点未就绪，区域按账号推断)'));",
+  "  if (proxy.regionAligned === false) {",
+  "    line.classList.add('bad');",
+  "    line.append(el('span', 'warn', 'token 与出网点区域不一致，请求会被拒绝，请重新切换账号'));",
+  "    line.append(el('div', 'note', 'token 区域 ' + (proxy.tokenRegion || 'unknown') + ' / 出网点区域 ' + (proxy.upstreamRegion || 'unknown')));",
+  "  }",
+  "  host.append(line);",
   "}",
   "function tile(host, label, value) { const box = el('div', 'tile'); box.append(el('b', '', value)); box.append(el('span', '', label)); host.append(box); }",
   "function renderTiles(state) {",
@@ -228,7 +267,9 @@ const PANEL_SCRIPT = [
   "  try {",
   "    const result = await api('/api/switch', { method: 'POST', body: JSON.stringify({ uid }) });",
   "    await load();",
-  "    alert('已切换' + (result.verified === true ? '，探针 200 通过' : result.verified === false ? '，但探针失败' : '，反代离线未验证'));",
+  "    let text = '已切换' + (result.verified === true ? '，探针 200 通过' : result.verified === false ? '，但探针失败' : '，反代离线未验证');",
+  "    if (result.warning) text += '\\n\\n注意：' + result.warning;",
+  "    alert(text);",
   "  } catch (error) {",
   "    alert('切换失败：' + error.message);",
   "  } finally {",
@@ -238,6 +279,7 @@ const PANEL_SCRIPT = [
   "async function load() {",
   "  const state = await api('/api/state');",
   "  renderHeader(state);",
+  "  renderChain(state);",
   "  renderAccounts(state);",
   "  renderTiles(state);",
   "  renderChart(state);",
@@ -298,6 +340,7 @@ function renderPanel({ clientToken }) {
   '  <button id="btn-refresh">刷新</button>',
   '</header>',
   '<main>',
+  '  <section><h2>当前账号 → 区域 → 可用模型（只读）</h2><div id="chain"></div></section>',
   '  <section><h2>账号</h2><div id="accounts" class="accounts"></div><div class="note" id="align-note"></div></section>',
   '  <section><h2>今日 / 近 30 天消耗</h2><div class="tiles" id="tiles"></div><div class="chart" id="chart"></div>',
   '    <div class="legend"><em>反代请求数</em><em class="cream">WorkBuddy 积分</em></div><div class="note" id="sources"></div></section>',

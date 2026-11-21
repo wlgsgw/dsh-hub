@@ -18,6 +18,21 @@
 
 装完重启 DSH（bundle patch 只在启动时装配），左侧侧栏会多出 **DSH Hub** 图标（order 35，紧挨 Purge 之后）。
 
+## 换机 / 其他用户安装（兼容性说明）
+
+本插件不含任何用户绝对路径，可直接在任意用户目录安装。安装后按下面顺序确认即可：
+
+1. **无需改代码**：包内 `src/`、`web/`、`dist/client.js` 已是完整且自洽的版本（区域判定、原子回滚、模型路由齐全）。若从旧版本升级，务必用本目录整体覆盖，不要只替换个别文件——旧版 `src/health.mjs` 缺 `hostRegion/regionConsistent` 等导出，会导致宿主加载即报错、面板空白。
+2. **配置路径**：`dsh-hub.json` 全部用 `~` 展开，装到谁机器上就指向谁的 home：
+   - `home` → `<用户>/.dsh/wb-hub`（账号库）
+   - `proxy.pluginDir` → `<用户>/.dsh/wb-proxy`（反代插件目录；若你的反代装在别处，改这一项为实际路径或写 `~` 开头路径）
+   - `workbuddy.*` → `<用户>/.workbuddy/...`
+   也可以用环境变量 `WB_HUB_CONFIG` 指到自定义配置文件。
+3. **反代地址**：`proxy.baseURL` 默认 `http://127.0.0.1:8787`。若本机反代端口不同，改这里。
+4. **前端产物**：`dist/client.js` 由 `web/` 构建而来；若改了 `web/*.js`，执行 `node web/build.mjs` 重新生成，并用 `node web/build.mjs --check` 确认一致，否则前端与后端 API 会错位。
+5. **平台差异**：Windows 支持 L0 内存扫描（`scan-token.ps1`）；macOS / Linux 上该方式不可用，请用扫码登录或粘贴 token（L1/L2）。其余功能三平台一致。
+6. **自检**：换机后跑 `node scripts/smoke.mjs`（服务冒烟）与工作区根目录的 `hub-fix-linkcheck.mjs` / `hub-fix-selftest.mjs`（区域与回滚），全部 PASS 即为兼容。诊断脚本支持 `HUB_SRC=<插件src目录>` 或第一个参数指定源码路径。
+
 ## 区域（国内版 / 国际版）
 
 WorkBuddy 有多套独立部署，账号与积分**互不通用**，token 也不能跨区使用：

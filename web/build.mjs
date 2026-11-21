@@ -254,7 +254,10 @@ async function bundle() {
   const code = head + chunks.join('\n') + tail;
   if (CHECK_ONLY) {
     const existing = await readFile(OUT, 'utf8').catch(() => '');
-    if (existing !== code) {
+    // BUILD_STAMP 每次 build 都会由 Date.now() 重写，属于构建指纹而非源码内容；
+    // 比对时归一化，避免"刚 build 完 check 就失败"的假阴性。
+    const normalize = (text) => text.replace(/const BUILD_STAMP = "[^"]*";/gu, 'const BUILD_STAMP = "<stamp>";');
+    if (normalize(existing) !== normalize(code)) {
       process.exitCode = 1;
       process.stdout.write('build --check: ' + OUT + ' 与源码不一致，需要重新构建\n');
       return;

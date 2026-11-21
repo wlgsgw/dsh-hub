@@ -65,7 +65,10 @@ export function inferRegion({ region, payload, baseURL } = {}) {
   const issuer = typeof payload?.iss === 'string' ? payload.iss : '';
   const host = typeof baseURL === 'string' ? baseURL : '';
   const blob = issuer + ' ' + host;
-  if (/\.ai\b|workbuddy\.ai|codebuddy\.ai/u.test(blob)) return 'intl';
-  if (/\.cn\b|workbuddy\.cn|codebuddy\.cn|tencent\.com/u.test(blob)) return 'cn';
+  // 顺序必须是 global → intl → cn：codebuddy.ai 同样是 .ai 域名，
+  // 先判 .ai 的话 global 永远落到 intl，推断结果再也不会有 'global'。
+  if (/codebuddy\.ai\b/u.test(blob)) return 'global';
+  if (/workbuddy\.ai\b|\.ai\b/u.test(blob)) return 'intl';
+  if (/workbuddy\.cn\b|codebuddy\.cn\b|tencent\.com\b|\.cn\b/u.test(blob)) return 'cn';
   return DEFAULT_REGION;
 }

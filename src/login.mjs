@@ -30,6 +30,10 @@ export function describeToken(token) {
 
 /** Runs the proxy's scan-token.ps1 (read-only memory scan) and returns the token it produced, if any. */
 export function scanWorkbuddyToken({ pluginDir, timeoutMs = 240_000 }) {
+  // L0 内存扫描靠 Windows PowerShell 跑反代的 scan-token.ps1，非 Windows 无此能力。
+  if (process.platform !== 'win32') {
+    return Promise.reject(new Error('内存扫描（L0）仅支持 Windows（当前 ' + process.platform + '）；请用扫码登录或粘贴 token'));
+  }
   const script = join(pluginDir, 'src', 'scan-token.ps1');
   if (!existsSync(script)) return Promise.reject(new Error(`scan script not found: ${script}`));
   const tokenFile = readTokenFileSafe(pluginDir);

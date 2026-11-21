@@ -47,7 +47,7 @@
  * "拿数据 + 轮询 + 错误态"；React 由调用方用 setReact() 注入，因此本文件在 node
  * 下可以直接 import 做单测（不需要 React，也不碰 DOM）。
  *
- * 端点（全部同源，经宿主 /dsh-hub 前缀代理到 127.0.0.1:8788，hub token 留在宿主侧）：
+ * 端点（全部同源，经宿主 /dsh-hub 前缀路由直连宿主进程内的服务，不监听任何端口；hub token 留在宿主侧）：
  *   GET  /api/state            聚合状态
  *   POST /api/switch           { uid, dryRun? }
  *   POST /api/refresh          { uid } | { all: true }
@@ -895,7 +895,7 @@ function LoginTab(props) {
       h('label', { className: 'wbh-note' }, h('input', { type: 'checkbox', ref: activeRef }), ' 同时设为反代账号')),
     h('div', { className: 'wbh-note', style: { marginTop: 16 } },
       'L2 · 完整登录页（登录完成后回来点 L0 收口）：',
-      h('a', { href: props.loginUrl || 'http://127.0.0.1:8788/login', target: '_blank', rel: 'noreferrer' }, ' 打开 DSH Hub 登录页')),
+      h('a', { href: props.loginUrl || '/dsh-hub/login', target: '_blank', rel: 'noreferrer' }, ' 打开 DSH Hub 登录页')),
     h('div', { className: 'wbh-note' },
       '说明：L0 只读内存，不改任何登录态；L1 的 token 只在 hub 本地落盘（0600）。'),
   );
@@ -914,7 +914,7 @@ function DiagnosticTab(props) {
     null,
     h('table', { className: 'wbh-table' },
       h('tbody', null,
-        row('proxy', '反代 8787', health.up ? h(Pill, { tone: 'ok' }, '在线') : h(Pill, { tone: 'bad' }, '离线 ' + (health.error || ''))),
+        row('proxy', '反代' + (proxy.url ? ' · ' + proxy.url : ''), health.up ? h(Pill, { tone: 'ok' }, '在线') : h(Pill, { tone: 'bad' }, '离线 ' + (health.error || ''))),
         row('mode', '通道', h('span', null, (health.credit && health.credit.mode) || '—', health.credit && health.credit.direct ? ' · direct' : '', health.credit && health.credit.fallbackToKey === false ? '' : ' · 可回落 key')),
         row('models', '模型', h('span', { className: 'wbh-meta' }, (health.models || []).join(' ') || '—')),
         row('align', '账号对齐', proxy.aligned ? h(Pill, { tone: 'ok' }, 'yes') : h(Pill, { tone: 'warn' }, 'no')),
@@ -935,7 +935,7 @@ function DiagnosticTab(props) {
       ? null
       : h('div', { className: 'wbh-err' }, 'token.json 与 snapshot 不一致：下一次请求会触发约 2 分钟的内存重扫。到「账号」页点一次「一键切换」即对齐。'),
     h('div', { className: 'wbh-note' },
-      '诊断口径：反代在线 = 8787/healthz 可达；账号对齐 = token.json.sub 与 snapshot.primary.uid 相等；数据源可用性只看本地文件/接口能否打开，不影响页面其它部分。'),
+      '诊断口径：反代在线 = 配置的 proxy.baseURL/healthz 可达；账号对齐 = token.json.sub 与 snapshot.primary.uid 相等；数据源可用性只看本地文件/接口能否打开，不影响页面其它部分。'),
   );
 }
 
@@ -1216,7 +1216,7 @@ function setHostRequire(fn) {
 const h = (...args) => getReact().createElement(...args);
 
 /** 构建指纹：每次 build 重写，用来判断浏览器是否加载了新 bundle。 */
-const BUILD_STAMP = "rmwgaelg7";
+const BUILD_STAMP = "rmwq1c8gx";
 
 function useHook(name, ...args) {
   return getReact()[name](...args);

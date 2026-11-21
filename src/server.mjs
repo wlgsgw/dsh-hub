@@ -21,7 +21,7 @@
  * route, and lib/proxy.js adds `x-api-key` (or `?token=`) from plugin config before forwarding.
  * Nothing here binds a port.
  */
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { readConfig } from './paths.mjs';
 import { AccountStore } from './store.mjs';
 import { describeToken, normalizePastedToken, scanWorkbuddyToken } from './login.mjs';
@@ -30,7 +30,8 @@ import { pollQrSignin, startQrSignin } from './qrsignin.mjs';
 import { REGIONS, apiFor, normalizeRegion } from './regions.mjs';
 import { fetchAccounts, fetchCheckin, fetchCredits, probeToken } from './upstream.mjs';
 import { alignUpstream, switchAccount, readTokenFile } from './switch.mjs';
-import { accountsAligned, proxyHealth, readProxyToken, readSnapshot } from './health.mjs';
+import { accountsAligned, hostRegion, proxyHealth, readProxyToken, readSnapshot, regionConsistent } from './health.mjs';
+import { describeRouting, routingTable } from './model-routing.mjs';
 import { buildUsageReport, creditDeltas, readCreditCurve, readProxyUsage, readWorkbuddyUsage } from './usage.mjs';
 import { renderPanel, renderLoginHelper } from './ui.mjs';
 
@@ -120,13 +121,32 @@ async function buildState({ refresh = false } = {}) {
   const snapshot = readSnapshot(cfg.workbuddy.accountSnapshot);
   const aligned = accountsAligned(proxyToken, snapshot);
 
+  // 账号对得上不代表链路对得上：CN token 撞上 codebuddy.ai 出网点时 aligned 仍是 true。
+  // 出网点直接从 /healthz 的 credit.baseURL 取（proxyHealth 已经把 body 展开了）。
+  const upstreamBaseURL = typeof health?.credit?.baseURL === 'string' && health.credit.baseURL.length > 0
+    ? health.credit.baseURL
+    : null;
+  const regionAligned = regionConsistent(proxyToken, upstreamBaseURL);
+  const upstreamRegion = upstreamBaseURL === null ? 'unknown' : hostRegion(upstreamBaseURL) ?? 'unknown';
+  const tokenRegion = proxyToken.tokenRegion ?? 'unknown';
+
+  // 「当前账号 → 当前区域 → 当前可用模型」必须是一条可见链：
+  // 光有区域还不够，用户要能一眼看到"我选的模型会被哪个上游模型计费、扣谁家的额度"。
+  // 区域判定用 upstreamRegion（反代真正出网的地方），它决定反代的 modelMap 走哪套；
+  // 反代没起来 / /healthz 读不到时退回账号区域，并标 regionUnknown，面板上说明是推断值。
+  const activeAccount = accounts.find((account) => account.uid === activeUid) ?? null;
+  const routingRegionKnown = upstreamRegion !== 'unknown';
+  const routingRegion = routingRegionKnown ? upstreamRegion : (activeAccount?.region ?? 'cn');
+  const modelRouting = routingTable(routingRegion);
+
   const curve = activeUid === null ? [] : readCreditCurve(store.creditsLogFile(activeUid));
   const workbuddy = readWorkbuddyUsage(cfg.workbuddy.db, 30);
   const proxyUsage = readProxyUsage(cfg.proxy.pluginDir, 30);
 
   return {
     at: Date.now(),
-    hub: { home: cfg.home, configFile: cfg.configFile, port: cfg.listen?.port ?? 8788 },
+    // 插件化后服务跑在宿主进程内、不监听任何端口；不再暴露旧的 8788 独立进程端口。
+    hub: { home: cfg.home, configFile: cfg.configFile, inProcess: true },
     regions: Object.values(REGIONS).map((region) => ({ id: region.id, label: region.label, short: region.short, baseURL: region.baseURL })),
     regionCounts: store.regionCounts(),
     accounts,
@@ -138,6 +158,21 @@ async function buildState({ refresh = false } = {}) {
       token: proxyToken,
       snapshot,
       aligned,
+      // 区域维度：aligned 只看账号，regionAligned 才看"这个号能不能从这个出网点出去"
+      regionAligned,
+      upstreamBaseURL,
+      upstreamRegion,
+      tokenRegion,
+      // 当前 activeUid 对应的账号（= 反代正在用谁的额度）
+      accountRegion: activeAccount?.region ?? null,
+      accountNickname: activeAccount?.nickname ?? '',
+      accountUidShort: typeof activeAccount?.uid === 'string' ? activeAccount.uid.slice(0, 8) : '',
+      accountCreditLeft: activeAccount?.credits?.left ?? null,
+      // 模型 → 实际计费的上游模型（静态表，见 model-routing.mjs 顶部的同步约定）
+      modelRouting,
+      routingRegion,
+      routingRegionKnown,
+      routingSummary: describeRouting(routingRegion).join(' · '),
       tokenFileConfigured: readTokenFile(cfg.proxy.pluginDir),
     },
     upstreamAccounts,
@@ -218,13 +253,62 @@ async function handleSwitch(res, body) {
   const health = await proxyHealth(cfg.proxy);
   if (!health.up) return reply(res, 503, { ok: false, error: 'proxy offline: ' + (health.error || cfg.proxy.baseURL) });
 
+  // Gate 0（预算可见）：切换前先算出"切过去会变成什么"，把风险明说，但绝不阻断 ——
+  // 积分为 0 的号仍然能切（hy3 免费兜底 / 仅用于取数），只是之后的请求会报额度不足。
+  const proxyTokenBefore = readProxyToken(cfg.proxy.pluginDir);
+  const upstreamBaseURLBefore = typeof health?.credit?.baseURL === 'string' && health.credit.baseURL.length > 0
+    ? health.credit.baseURL
+    : null;
+  const accountRegion = normalizeRegion(account.region);
+  const currentUpstreamRegion = upstreamBaseURLBefore === null ? 'unknown' : hostRegion(upstreamBaseURLBefore) ?? 'unknown';
+  const warnings = [];
+  const notes = {};
+
+  if (upstreamBaseURLBefore !== null && currentUpstreamRegion !== 'unknown' && currentUpstreamRegion !== accountRegion) {
+    notes.regionRealigned = { from: currentUpstreamRegion, to: accountRegion, baseURL: upstreamBaseURLBefore };
+    warnings.push(
+      '出网点区域不一致（当前 ' + currentUpstreamRegion + ' / 目标账号 ' + accountRegion + '），已自动对齐到 ' + accountRegion,
+    );
+  }
+  if (proxyTokenBefore.tokenRegion !== 'unknown' && proxyTokenBefore.tokenRegion !== accountRegion) {
+    notes.tokenRegionMismatch = { tokenRegion: proxyTokenBefore.tokenRegion, accountRegion };
+  }
+
+  const creditsLeft = account.lastCredits?.left ?? null;
+  const creditExhausted = typeof creditsLeft === 'number' && creditsLeft <= 0;
+  if (creditExhausted) {
+    warnings.push('该账号积分为 0，切换后只能使用 hy3 或直接报额度不足');
+    notes.creditExhausted = true;
+  }
+  const budget = {
+    accountRegion,
+    accountNickname: account.nickname ?? '',
+    accountUidShort: typeof account.uid === 'string' ? account.uid.slice(0, 8) : '',
+    creditLeft: creditsLeft,
+    routing: routingTable(accountRegion),
+    routingSummary: describeRouting(accountRegion).join(' · '),
+  };
+
   // Gate 2: the stored token must still be accepted by WorkBuddy. A rejected token in
   // token.json makes the proxy rescan process memory (~2 min of failures) - never write one.
   const validity = await probeToken(apiFor(account.region, cfg.api.timeoutMs), account.token);
   if (!validity.ok) return reply(res, 409, { ok: false, error: 'token rejected: ' + validity.error });
-  if (dryRun) return reply(res, 200, { ok: true, dryRun: true, uid, left: validity.left });
+  if (dryRun) {
+    return reply(res, 200, {
+      ok: true,
+      dryRun: true,
+      uid,
+      left: validity.left,
+      accountRegion,
+      budget,
+      notes,
+      ...(warnings.length > 0 ? { warning: warnings.join('；'), warnings } : {}),
+    });
+  }
 
   try {
+    // 先对齐出网点，再写 token.json 并探针；否则探针把海外 token 发到 CN 网关。
+    await alignUpstream(cfg.proxy, account.region, log);
     const result = await switchAccount({
       proxy: cfg.proxy,
       accountSnapshot: cfg.workbuddy.accountSnapshot,
@@ -232,8 +316,7 @@ async function handleSwitch(res, body) {
       log,
     });
     store.setActive(uid);
-    // 区域切换必须同时把反代出网点挪到同一片云，否则 token 会被对面的网关拒掉。
-    const aligned = await alignUpstream(cfg.proxy, account.region, log);
+    const aligned = result.upstream ?? null;
     cache = { state: null, at: 0 };
     // Refresh nickname/uin from the account the token actually belongs to.
     try {
@@ -252,7 +335,16 @@ async function handleSwitch(res, body) {
     } catch (error) {
       log({ route: 'switch', step: 'enrich-failed', error: String(error?.message ?? error) });
     }
-    return reply(res, 200, { ok: true, region: account.region, upstream: aligned, ...result });
+    return reply(res, 200, {
+      ok: true,
+      region: account.region,
+      accountRegion,
+      budget,
+      notes,
+      ...(warnings.length > 0 ? { warning: warnings.join('；'), warnings } : {}),
+      upstream: aligned,
+      ...result,
+    });
   } catch (error) {
     return reply(res, 409, { ok: false, error: String(error?.message ?? error) });
   }
@@ -420,6 +512,19 @@ async function handler(req, res) {
       const account = store.setRegion(body.uid, body?.region);
       cache = { state: null, at: 0 };
       return send(res, 200, { ok: true, account });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/proxy/unpin') {
+      try {
+        const file = readTokenFile(cfg.proxy.pluginDir);
+        const record = JSON.parse(readFileSync(file, 'utf8'));
+        delete record.pinned;
+        writeFileSync(file, JSON.stringify(record), 'utf8');
+        cache = { state: null, at: 0 };
+        return send(res, 200, { ok: true, unpinned: true, uid: record.sub ?? null });
+      } catch (error) {
+        return send(res, 500, { ok: false, error: String(error?.message ?? error) });
+      }
     }
 
     if (req.method === 'POST' && url.pathname === '/api/account/label') {
