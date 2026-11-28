@@ -12,5 +12,6 @@
   },
   "api": { "baseURL": "https://www.workbuddy.cn", "timeoutMs": 15000 },
   "poll": { "creditsMs": 300000, "proxyHealthMs": 60000 },
-  "alarm": { "lowCredit": 50 }
+  "alarm": { "lowCredit": 50 },
+  "auth": { "mode": "dpapi", "allowPlaintextFallback": true }
 }

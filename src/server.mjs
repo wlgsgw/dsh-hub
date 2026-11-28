@@ -24,8 +24,9 @@
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { readConfig } from './paths.mjs';
 import { AccountStore } from './store.mjs';
-import { describeToken, normalizePastedToken, scanWorkbuddyToken } from './login.mjs';
+import { describeToken, normalizePastedToken, readMemoryTokens, scanWorkbuddyToken } from './login.mjs';
 import { codebuddyStatus, readCodebuddySession } from './codebuddy-scan.mjs';
+import { scanAllAuth } from './auth-scan.mjs';
 import { pollQrSignin, startQrSignin } from './qrsignin.mjs';
 import { REGIONS, apiFor, normalizeRegion } from './regions.mjs';
 import { fetchAccounts, fetchCheckin, fetchCredits, probeToken } from './upstream.mjs';
@@ -145,8 +146,7 @@ async function buildState({ refresh = false } = {}) {
 
   return {
     at: Date.now(),
-    // 插件化后服务跑在宿主进程内、不监听任何端口；不再暴露旧的 8788 独立进程端口。
-    hub: { home: cfg.home, configFile: cfg.configFile, inProcess: true },
+    hub: { home: cfg.home, configFile: cfg.configFile, port: cfg.listen?.port ?? 8788 },
     regions: Object.values(REGIONS).map((region) => ({ id: region.id, label: region.label, short: region.short, baseURL: region.baseURL })),
     regionCounts: store.regionCounts(),
     accounts,
@@ -229,8 +229,7 @@ function send(res, status, payload, headers = {}) {
 }
 
 function authorized(req, url) {
-  if (!cfg.clientToken) return true;
-  const header = req.headers['x-api-key'] ?? req.headers.authorization?.replace(/^Bearer\s+/iu, '');
+  if (!cfg.clientToken) return true;  const header = req.headers['x-api-key'] ?? req.headers.authorization?.replace(/^Bearer\s+/iu, '');
   return header === cfg.clientToken || url.searchParams.get('token') === cfg.clientToken;
 }
 
@@ -361,7 +360,9 @@ async function handler(req, res) {
   }
   if (req.method === 'GET' && url.pathname === '/healthz') {
     // The Host owns the socket, so there is no port to report; describeHub() is the source of truth.
-    return send(res, 200, { ok: true, accounts: store.list().length, host: 'in-process' });
+    // clientToken 一并返回：侧边栏插件面板（dist/client.js）拿不到 SSR 注入的 token，
+    // 首次请求前先读这里，否则 /api/* 全部 401，面板会一直显示「未就绪」。
+    return send(res, 200, { ok: true, accounts: store.list().length, host: 'in-process', clientToken: cfg.clientToken ?? '' });
   }
 
   if (!authorized(req, url)) return send(res, 401, { ok: false, error: 'invalid hub token' });
@@ -498,12 +499,91 @@ async function handler(req, res) {
 
     if (req.method === 'POST' && url.pathname === '/api/login/scan') {
       const result = await scanWorkbuddyToken({ pluginDir: cfg.proxy.pluginDir });
-      const account = store.upsert(
-        { token: result.token, exp: result.exp, uid: result.uid, obtainedBy: 'memory-scan' },
-        { makeActive: false },
-      );
+      // 内存扫描通常一次带出多个账号（本机登录过的都在 WorkBuddy 进程里）。
+      // 全部入库（makeActive=false），否则「新登录的账号」会被 pin 守卫挡在 hub 外 ——
+      // 旧代码只 upsert token.json 那一条，而 pin 有效时 token.json 根本不更新。
+      const memory = readMemoryTokens(cfg.proxy.pluginDir);
+      const candidates = new Map();
+      if (result.token && result.token.length > 20) {
+        candidates.set(result.uid ?? '', { token: result.token, exp: result.exp, uid: result.uid, obtainedBy: 'memory-scan' });
+      }
+      for (const item of memory.accounts) {
+        if (item.token.length < 20) continue;
+        const existing = candidates.get(item.uid);
+        if (existing === undefined || (item.exp ?? 0) > (existing.exp ?? 0)) {
+          candidates.set(item.uid, { token: item.token, exp: item.exp, uid: item.uid, nickname: item.nickname, obtainedBy: 'memory-scan' });
+        }
+      }
+      const saved = [];
+      const failed = [];
+      for (const record of candidates.values()) {
+        try {
+          saved.push(store.upsert({ ...record }, { makeActive: false }));
+        } catch (error) {
+          failed.push({ uid: record.uid ?? null, error: String(error?.message ?? error) });
+        }
+      }
       cache = { state: null, at: 0 };
-      return send(res, 200, { ok: true, account, ms: result.ms });
+      const best = saved.find((account) => account.uid === result.uid)
+        ?? saved.sort((a, b) => (b.expiresInHours ?? 0) - (a.expiresInHours ?? 0))[0]
+        ?? null;
+      return send(res, 200, {
+        ok: saved.length > 0,
+        account: best,
+        accounts: saved,
+        imported: saved.length,
+        failed,
+        memoryFile: memory.file,
+        ms: result.ms,
+        source: result.source ?? 'mem-tokens',
+      });
+    }
+
+    // 统一登录态扫描：巡检本机所有来源（WorkBuddy 快照/DB、CodeBuddy、反代 token、hub 库），
+    // 只读，不写任何账号。import=1 时把有 token 但没入库的账号并入 hub（可选 makeActive）。
+    if (req.method === 'GET' && url.pathname === '/api/login/scan-all') {
+      const report = await scanAllAuth({
+        workbuddyHome: cfg.workbuddy?.home,
+        pluginDir: cfg.proxy.pluginDir,
+      });
+      return send(res, 200, { ok: true, ...report });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/login/scan-all') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const report = await scanAllAuth({
+        workbuddyHome: cfg.workbuddy?.home,
+        pluginDir: cfg.proxy.pluginDir,
+      });
+      if (body?.import !== true) return send(res, 200, { ok: true, ...report });
+      // 入库：只导入「有 token 但不在 hub」的账号；缺 token 的（如仅快照有 uid）跳过并报原因。
+      const imported = [];
+      const skipped = [];
+      for (const account of report.accounts) {
+        if (account.inHub) continue;
+        if (account.hasToken !== true) {
+          skipped.push({ uid: account.uid, nickname: account.nickname, reason: '该来源只有账号元信息，没有可用 token，无法直接入库（需用该账号扫码或粘贴 token）' });
+          continue;
+        }
+        const detail = (account.details ?? []).find((d) => d.hasToken === true) ?? {};
+        const region = normalizeRegion(body?.region ?? account.region ?? detail.domain ?? 'cn');
+        const saved = store.upsert(
+          {
+            token: detail.token,
+            refreshToken: detail.refreshToken,
+            exp: account.exp ?? undefined,
+            uid: account.uid,
+            nickname: account.nickname,
+            obtainedBy: 'auth-scan',
+            region,
+            baseURL: REGIONS[region].baseURL,
+          },
+          { makeActive: body?.makeActive === true && imported.length === 0 },
+        );
+        imported.push(saved);
+      }
+      if (imported.length > 0) cache = { state: null, at: 0 };
+      return send(res, 200, { ok: true, imported, skipped, ...report });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/account/region') {
@@ -539,6 +619,25 @@ async function handler(req, res) {
       store.remove(body?.uid);
       cache = { state: null, at: 0 };
       return send(res, 200, { ok: true });
+    }
+
+    // 反代最近请求（流量页可视化）：透传 wb-proxy 的 GET /requests（环形缓冲，带鉴权）。
+    if (req.method === 'GET' && url.pathname === '/api/proxy/requests') {
+      const limit = Math.min(Number(url.searchParams.get('limit')) || 200, 200);
+      try {
+        const target = `${String(cfg.proxy.baseURL).replace(/\/+$/u, '')}/requests?limit=${limit}`;
+        const response = await fetch(target, {
+          headers: cfg.proxy.clientToken ? { 'x-api-key': cfg.proxy.clientToken } : {},
+          signal: AbortSignal.timeout(5000),
+        });
+        const payload = await response.json();
+        if (!response.ok || payload?.ok !== true) {
+          return send(res, 502, { ok: false, error: `proxy /requests ${response.status}`, requests: [] });
+        }
+        return send(res, 200, { ok: true, proxyUrl: cfg.proxy.baseURL, count: payload.count ?? 0, requests: payload.requests ?? [], at: Date.now() });
+      } catch (error) {
+        return send(res, 502, { ok: false, error: String(error?.message ?? error), requests: [] });
+      }
     }
 
     return send(res, 404, { ok: false, error: `no route ${req.method} ${url.pathname}` });

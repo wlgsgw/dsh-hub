@@ -23,6 +23,20 @@ const WX_QR = 'https://open.weixin.qq.com/connect/qrcode';
 const WX_POLL = 'https://lp.open.weixin.qq.com/connect/l/qrconnect';
 const ONEID_CALLBACK = 'https://account.tencent.com/idp/social-callback.html';
 
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+const LOG_DIR = join(homedir(), '.dsh', 'wb-hub', 'logs');
+
+/** 调试日志：追加到 hub 数据目录，方便排查扫码链路。 */
+function debugLog(tag, data) {
+  try {
+    mkdirSync(LOG_DIR, { recursive: true });
+    appendFileSync(join(LOG_DIR, 'qrsignin.log'),
+      new Date().toISOString() + ' [' + tag + '] ' + JSON.stringify(data) + '\n');
+  } catch { /* 日志失败不影响主流程 */ }
+}
+
 /** 区域 → WorkBuddy realm 基址。CN 与海外版路径完全一致，只是 host 不同。 */
 function realmOf(region) {
   const base = region === 'intl'
@@ -131,7 +145,25 @@ export async function completeSignin({ stateToken, wxCode, region = 'cn', timeou
     body: JSON.stringify({ state_token: stateToken, code: wxCode }),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!exchanged.ok) throw new Error('oneid social/callback HTTP ' + exchanged.status + ': ' + (await exchanged.text()).slice(0, 200));
+  if (!exchanged.ok) {
+    const errText = await exchanged.text().catch(() => '');
+    debugLog('callback-fail', { status: exchanged.status, body: errText.slice(0, 400), wxCodeLen: wxCode.length, wxCodePrefix: wxCode.slice(0, 8) });
+    // E0010612：新微信号在 OneID 未绑定手机号，需先在浏览器完成一次补绑，之后扫码即可直接通过。
+    if (errText.includes('E0010612')) {
+      const hint = '该微信账号在 OneID 尚未绑定手机号，OneID 拒绝签发一次性 code。'
+        + '请先用同一微信在浏览器打开 ' + zone.base + ' 完成登录并补绑手机号，'
+        + '绑定成功后再回到这里重新扫码（不需要重复绑定）。';
+      debugLog('callback-fail-hint', { hint });
+      const err = new Error(hint);
+      err.code = 'ONEID_PHONE_UNBOUND';
+      err.oneidCode = 'E0010612';
+      err.needsManualBind = true;
+      err.bindUrl = zone.base;
+      throw err;
+    }
+    throw new Error('oneid social/callback HTTP ' + exchanged.status + ': ' + errText.slice(0, 200));
+  }
+  debugLog('callback-ok', { wxCodeLen: wxCode.length });
   const oneId = await readJson(exchanged);
 
   // OneID 可能直接给 code（Ready），也可能继续要二次验证

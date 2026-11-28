@@ -70,7 +70,29 @@ export async function readUpstreamBaseURL(proxy) {
   }
 }
 
-async function probe(proxy, { account, timeoutMs = 60000 } = {}) {
+/**
+ * 探针模型按出网点区域分组，按顺序试：任何一支 200 就证明「token 可用 + 反代链路通」。
+ * 只押一个模型会误判：CN 出网点上混元系（hy4/hy3/hy4-flash）经常因为账号没有该模型权益
+ * 直接 502 no_key_channel，而 deepseek 系是好的；海外出网点反过来（deepseek 被改写成 hy4）。
+ * 误判的代价是整次切换被回滚 —— 面板上就是「切不动账号」。
+ */
+const PROBE_MODELS = {
+  cn: ['deepseek-flash', 'deepseek-v4-pro', 'hy4-flash', 'hy4', 'hy3'],
+  intl: ['hy4', 'hy4-flash', 'hy3', 'deepseek-flash'],
+  global: ['hy4', 'hy4-flash', 'hy3', 'deepseek-flash'],
+};
+
+function probeModelsFor(proxy, region = 'cn') {
+  const configured = Array.isArray(proxy?.probeModels)
+    ? proxy.probeModels.filter((model) => typeof model === 'string' && model.length > 0)
+    : typeof proxy?.probeModel === 'string' && proxy.probeModel.length > 0
+      ? [proxy.probeModel]
+      : [];
+  if (configured.length > 0) return configured;
+  return PROBE_MODELS[region] ?? PROBE_MODELS.cn;
+}
+
+async function probeOnce(proxy, { account, model, timeoutMs = 60000 } = {}) {
   // account != null => dry run: test that stored token without touching token.json.
   // Requires the proxy's optional hub bridge (x-wb-hub-token-override); without it the
   // request simply uses the current account and still proves the proxy path is alive.
@@ -87,19 +109,39 @@ async function probe(proxy, { account, timeoutMs = 60000 } = {}) {
     method: 'POST',
     headers,
     body: JSON.stringify({
-      // 国际版/全球站不认 deepseek-v4-flash，探针必须用 hy4，否则 400 → 反代 fallback → 402 误判回滚。
-      model: proxy.probeModel ?? 'hy4',
+      model,
       max_tokens: 8,
       // 全球站（codebuddy.ai）要求首条必须是 system，否则 400 code 11128 'first message is not system prompt'，
       // 探针必然失败 → 误判切换失败 → 回滚 token（baseURL 不回滚）→ 留下 global 出网点 + CN token 的必 401 状态。
-      // 顶层 system 由反代转成 messages[0]（Anthropic 风格），hy4 保持不动。
+      // 顶层 system 由反代转成 messages[0]（Anthropic 风格）。
       system: 'You are a helpful assistant.',
       messages: [{ role: 'user', content: 'reply: PONG' }],
     }),
     signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await response.text();
-  return { ok: response.ok, status: response.status, detail: text.slice(0, 300) };
+  return { ok: response.ok, status: response.status, model, detail: text.slice(0, 300) };
+}
+
+/** 依次试该区域的探针模型，第一个 200 即成功；全失败时把最后一次的失败原样带回。 */
+async function probe(proxy, { account, region = 'cn', timeoutMs = 60000 } = {}) {
+  const models = probeModelsFor(proxy, region);
+  const failures = [];
+  for (const model of models) {
+    let card;
+    try {
+      card = await probeOnce(proxy, { account, model, timeoutMs });
+    } catch (error) {
+      failures.push({ ok: false, status: 0, model, detail: String(error?.message ?? error) });
+      continue;
+    }
+    if (card.ok) return { ...card, tried: models };
+    failures.push(card);
+    // 401/403 是 token 本身被拒，换模型没用，直接判失败。
+    if (card.status === 401 || card.status === 403) break;
+  }
+  const last = failures[failures.length - 1] ?? { ok: false, status: 0, detail: 'no probe model' };
+  return { ...last, ok: false, tried: models, failures };
 }
 
 /**
@@ -148,7 +190,7 @@ export async function alignUpstream(proxy, region, log = () => {}) {
 
 export async function switchAccount({ proxy, accountSnapshot, account, dryRun = false, log = () => {} }) {
   if (dryRun) {
-    const card = await probe(proxy, { account });
+    const card = await probe(proxy, { account, region: account.region ?? 'cn' });
     log({ route: 'switch', step: 'dry-run', uid: account.uid, ok: card.ok, status: card.status });
     return { ok: card.ok, uid: account.uid, verified: card.ok, dryRun: true, detail: card.detail };
   }
@@ -218,12 +260,13 @@ export async function switchAccount({ proxy, accountSnapshot, account, dryRun = 
   let verified = null;
   let verifyError = null;
   try {
-    verified = await probe(proxy);
+    verified = await probe(proxy, { region: account.region ?? 'cn' });
   } catch (error) {
     verifyError = String(error?.message ?? error);
   }
 
-  if (verified !== null && !verified.ok) {
+  const authFailure = verified !== null && !verified.ok && (verified.status === 401 || verified.status === 403);
+  if (authFailure) {
     restore(tokenFile, previousToken);
     restore(snapshotFile, previousSnap);
     // 上游必须一起回滚：token 已经还原成旧账号，出网点却还停在新区域的话，
@@ -256,6 +299,12 @@ export async function switchAccount({ proxy, accountSnapshot, account, dryRun = 
       ? '上游未能确认回滚（切换前 /healthz 不可读）'
       : `上游已回滚到 ${upstreamRestored.region}${upstreamRestored.ok ? '' : '（回滚请求未成功，请手动确认）'}`;
     throw new Error(`切换后探针失败（${verified.status}），已回滚：${verified.detail}；${upstreamNote}`);
+  }
+  if (verified !== null && !verified.ok) {
+    // 非鉴权失败（400/402/429/502，典型如 CN 出网点上该账号没有混元系权益 → 探针模型 502 no_key_channel）：
+    // token 已在 Gate 2 由 WorkBuddy 校验，token.json 与 snapshot 也已经原子写入并一致，
+    // 不能因为"这个探针模型不可用"就回滚整次切换 —— 否则面板上就是永远切换失败。
+    log({ route: 'switch', step: 'probe-inconclusive', uid: account.uid, status: verified.status, model: verified.model, detail: verified.detail });
   }
   if (verified === null) {
     // Proxy down is not a switch failure: the files are consistent, it will pick them up on start.

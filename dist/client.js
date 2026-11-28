@@ -47,7 +47,7 @@
  * "拿数据 + 轮询 + 错误态"；React 由调用方用 setReact() 注入，因此本文件在 node
  * 下可以直接 import 做单测（不需要 React，也不碰 DOM）。
  *
- * 端点（全部同源，经宿主 /dsh-hub 前缀路由直连宿主进程内的服务，不监听任何端口；hub token 留在宿主侧）：
+ * 端点（全部同源，经宿主 /dsh-hub 前缀代理到 127.0.0.1:8788，hub token 留在宿主侧）：
  *   GET  /api/state            聚合状态
  *   POST /api/switch           { uid, dryRun? }
  *   POST /api/refresh          { uid } | { all: true }
@@ -90,12 +90,52 @@ function getReact() {
  * @param {{base?: string, fetchImpl?: typeof fetch}} [options]
  */
 exports.getReact = getReact;
+/** 缓存的 hub token：侧边栏面板没有 SSR 注入，首次用 /healthz 取一次。 */
+let cachedHubToken = null;
+async function resolveHubToken(doFetch, base) {
+  if (cachedHubToken !== null) return cachedHubToken;
+  if (typeof globalThis !== 'undefined' && typeof globalThis.__DSH_HUB_TOKEN__ === 'string') {
+    cachedHubToken = globalThis.__DSH_HUB_TOKEN__;
+    return cachedHubToken;
+  }
+  try {
+    const here = new URL(globalThis.location.href);
+    const fromQuery = here.searchParams.get('token');
+    if (fromQuery !== null && fromQuery.length > 0) {
+      cachedHubToken = fromQuery;
+      return cachedHubToken;
+    }
+  } catch {
+    /* 非浏览器环境 */
+  }
+  try {
+    const probe = await doFetch(base + '/healthz', { headers: { 'content-type': 'application/json' } });
+    const info = await probe.json();
+    if (info !== null && typeof info === 'object' && typeof info.clientToken === 'string') {
+      cachedHubToken = info.clientToken;
+      return cachedHubToken;
+    }
+  } catch {
+    /* healthz 不可达时退回空 token，由服务端授权逻辑决定 */
+  }
+  cachedHubToken = '';
+  return cachedHubToken;
+}
+
 async function api(path, body, options = {}) {
   const base = options.base === undefined ? DEFAULT_BASE : options.base;
   const doFetch = options.fetchImpl ?? (typeof fetch === 'function' ? fetch : null);
   if (doFetch === null) throw new Error('DSH Hub: 当前环境没有 fetch');
   const url = /^https?:/iu.test(path) ? path : base + path;
-  const init = { headers: { 'content-type': 'application/json' } };
+  const headers = { 'content-type': 'application/json' };
+  // Host 起了 clientToken 时，/api/* 必须带凭据，否则一律 401 —— 侧边栏插件面板
+  // 的请求不带 token，表现为一直显示「DSH Hub 未就绪」。这里按优先级取：
+  // 显式 options.clientToken → 页面 URL 的 ?token= → 全局注入值 → 同源 cookie 无需。
+  const token = (typeof options.clientToken === 'string' && options.clientToken.length > 0)
+    ? options.clientToken
+    : await resolveHubToken(doFetch, base);
+  if (token.length > 0) headers['x-api-key'] = token;
+  const init = { headers };
   if (body !== undefined) {
     init.method = 'POST';
     init.body = JSON.stringify(body);
@@ -309,6 +349,12 @@ function createHubStore(options = {}) {
      * 失败写进 error 并返回 null（组件不炸，界面显示红字）。
      */
     async run(label, task) {
+      // 并发守卫：一键切换要原子写 token.json + account-snapshot 两个文件，
+      // 双击两次会让两次切换交叉写入（前一次的探针还可能拿后一次的 token 判成败）。
+      if (snapshot.busy === true) {
+        publish({ error: '上一个操作还没结束（' + (snapshot.busyLabel || '处理中') + '），等它完成再点。' });
+        return null;
+      }
       publish({ busy: true, busyLabel: label ?? '', error: null });
       try {
         const result = await task();
@@ -339,6 +385,8 @@ const actions = {
   removeAccount: (uid, opts = {}) => api('/api/account/remove', { uid }, opts),
   labelAccount: (uid, label, opts = {}) => api('/api/account/label', { uid, label }, opts),
   scanLogin: (opts = {}) => api('/api/login/scan', {}, opts),
+  scanAll: (opts = {}) => api('/api/login/scan-all', { import: true, makeActive: opts.makeActive === true }, opts),
+  proxyRequests: (opts = {}) => api('/api/proxy/requests?limit=200', undefined, opts),
   startQr: (region, opts = {}) => api('/api/login/qr/start', { region }, opts),
   pollQr: (stateToken, makeActive, opts = {}) => api('/api/login/qr/poll', { stateToken, makeActive: makeActive === true }, opts),
   setRegion: (uid, region, opts = {}) => api('/api/account/region', { uid, region }, opts),
@@ -360,21 +408,16 @@ exports.STATE_KEYS = STATE_KEYS;
 
   __defs["panels.js"] = function (require, module, exports) {
 /**
- * DSH Hub — 五个面板组件（ESM，React 通过 globalThis.React / setReact 注入）。
+ * DSH Hub UI v2 — panels（CJS 源码，由 splice-v2.mjs 拼进 dist/client.js）。
  *
- *   AccountsTab  账号卡列表：一键切换 / 刷新积分 / 移除
- *   CreditsTab   积分看板：剩余/总量/已用/套餐 + 分组进度条 + 签到
- *   UsageTab     消耗视图：今日 tiles + 30 天双柱状图 + 未对账差额 + 最近会话表
- *   LoginTab     登录：L0 扫描 / L1 粘贴 / L2 内嵌入口
- *   DiagnosticTab 诊断：反代 8787 健康、token/snapshot 一致性、数据源可用性
- *
- * 约定：组件只读 props.state（normalizeState 之后的形状）、props.busy 与回调；
- * 所有动作由外层 HubPage 通过 state.js 的 store.run 注入，组件内不发请求。
+ * 三个 tab：总览（账号+积分+实时请求）/ 用量（流量+消耗）/ 管理（登录+维护+系统状态）。
+ * 设计基准：Linear/Vercel 控制台 —— 安静的外壳、醒目的数据；高频操作一屏直达。
  */
 const { getReact } = require("state.js");
 
 const h = (...args) => getReact().createElement(...args);
 const Pill = (props) => h('span', { className: 'wbh-pill ' + (props.tone || '') }, props.children);
+const Dot = (props) => h('i', { className: 'wbh-dot ' + (props.tone || ''), title: props.title || '' });
 
 function fmt(n, d) {
   const value = Number(n);
@@ -385,123 +428,517 @@ function fmt(n, d) {
 exports.fmt = fmt;
 function short(ms) {
   try {
-    return new Date(ms).toLocaleString('zh-CN', {
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
+    return new Date(ms).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   } catch {
     return '—';
   }
 }
 
+exports.short = short;
+function shortDay(ms) {
+  try {
+    return new Date(ms).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '—';
+  }
+}
+
+exports.shortDay = shortDay;
+
+/** 全部账号积分合计；没刷新过的号是「未知」，不摊平进总量。 */
+function sumCredits(accounts) {
+  const list = Array.isArray(accounts) ? accounts : [];
+  const sum = { left: 0, total: 0, used: 0, known: 0, unknown: 0 };
+  for (const account of list) {
+    const credits = account === null || account === undefined ? null : account.credits;
+    const left = credits === null || credits === undefined ? NaN : Number(credits.left);
+    if (!Number.isFinite(left)) {
+      sum.unknown += 1;
+      continue;
+    }
+    const total = Number(credits.total);
+    const used = Number(credits.used);
+    sum.known += 1;
+    sum.left += left;
+    sum.total += Number.isFinite(total) ? total : 0;
+    sum.used += Number.isFinite(used) ? used : 0;
+  }
+  return sum;
+}
+
+exports.sumCredits = sumCredits;
+
+/** 当前反代账号置顶，其余按剩余积分降序，未知垫底。 */
+function sortAccounts(accounts) {
+  const list = Array.isArray(accounts) ? accounts : [];
+  return list.slice().sort((a, b) => {
+    if ((a.active === true) !== (b.active === true)) return a.active === true ? -1 : 1;
+    const leftA = Number(a.credits === null || a.credits === undefined ? NaN : a.credits.left);
+    const leftB = Number(b.credits === null || b.credits === undefined ? NaN : b.credits.left);
+    const keyA = Number.isFinite(leftA) ? leftA : -Infinity;
+    const keyB = Number.isFinite(leftB) ? leftB : -Infinity;
+    if (keyA !== keyB) return keyB - keyA;
+    return String(a.nickname || a.uid || '').localeCompare(String(b.nickname || b.uid || ''), 'zh-CN');
+  });
+}
+
+exports.sortAccounts = sortAccounts;
+
+const REGION_LABEL = { cn: '国内', intl: '国际', global: '全球' };
+exports.REGION_LABEL = REGION_LABEL;
+
+function regionCls(region) {
+  return region === 'intl' ? 'intl' : region === 'global' ? 'global' : 'cn';
+}
+
+exports.regionCls = regionCls;
+
+function accountName(account) {
+  return (account && (account.label || account.nickname)) || String((account && account.uid) || '').slice(0, 8) || '—';
+}
+
+exports.accountName = accountName;
+
+function hostOf(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url || '—';
+  }
+}
+
+exports.hostOf = hostOf;
+
+/** 折叠区：管理页的低频动作全部收进来，默认合上。 */
+function Collapse(props) {
+  const React = getReact();
+  const [open, setOpen] = React.useState(props.defaultOpen === true);
+  return h(
+    'div',
+    { className: 'wbh-collapse' + (open ? ' on' : '') },
+    h(
+      'button',
+      { className: 'wbh-collapse-head', onClick: () => setOpen(!open) },
+      h('span', { className: 'wbh-collapse-arrow' }, open ? '▾' : '▸'),
+      h('span', { className: 'wbh-collapse-title' }, props.title),
+      props.hint ? h('span', { className: 'wbh-collapse-hint' }, props.hint) : null,
+    ),
+    open ? h('div', { className: 'wbh-collapse-body' }, props.children) : null,
+  );
+}
+
+exports.Collapse = Collapse;
+
+/* ══════════════════════════ 总览 ══════════════════════════ */
+
 function tile(key, value, label) {
   return h('div', { className: 'wbh-tile', key }, h('b', null, value), h('span', null, label));
 }
 
-/** 一个分组一条进度条：剩余占比 < 10% 变红。 */
-function GroupRow(props) {
-  const group = props.group;
-  const ratio = group.total > 0 ? Math.max(0, Math.min(1, group.left / group.total)) : 0;
+/** 当前账号 hero：大数字 + 进度条 + 模型路由一行。 */
+function Hero(props) {
+  const state = props.state;
+  const active = (state.accounts || []).find((account) => account.active === true) ?? null;
+  const credits = active === null ? null : active.credits;
+  const lowCredit = state.alarm ? Number(state.alarm.lowCredit) || 50 : 50;
+  const ratio = credits && Number(credits.total) > 0
+    ? Math.max(0, Math.min(1, Number(credits.left) / Number(credits.total)))
+    : 0;
+  const proxy = state.proxy || {};
   return h(
     'div',
-    { className: 'wbh-group', key: group.kind },
+    { className: 'wbh-card wbh-hero' + (active ? '' : ' empty') },
     h(
       'div',
-      { className: 'wbh-group-head' },
-      h('span', null, group.name || group.kind),
-      h('span', { className: 'wbh-meta' }, fmt(group.left) + ' / ' + fmt(group.total) + ' 剩余'),
+      { className: 'wbh-hero-head' },
+      h('span', { className: 'wbh-label' }, '当前账号'),
+      active ? h(Pill, { tone: 'region wbh-r-' + regionCls(active.region) }, REGION_LABEL[active.region] || active.region) : null,
+      state.checkin
+        ? h(Pill, { tone: state.checkin.todayCheckedIn ? 'ok' : 'warn', title: '连续 ' + state.checkin.streakDays + ' 天 · 今日 +' + fmt(state.checkin.todayCredit) }, state.checkin.todayCheckedIn ? '今日已签' : '今日未签')
+        : null,
+      h('span', { className: 'wbh-spacer' }),
+      h('button', { className: 'wbh-btn ghost sm', onClick: props.onGoAdmin }, '管理'),
     ),
-    h('div', { className: 'wbh-bar' }, h('i', { className: ratio * 100 < 10 ? 'low' : '', style: { width: (ratio * 100).toFixed(1) + '%' } })),
+    active === null
+      ? h('div', { className: 'wbh-hero-empty' }, '没有启用中的账号 —— 到「管理」页添加，或在下面的列表里点「切换」。')
+      : h(
+          'div',
+          null,
+          h('div', { className: 'wbh-hero-name' }, accountName(active), h('span', { className: 'wbh-dim' }, ' · ' + String(active.uid).slice(0, 8))),
+          h(
+            'div',
+            { className: 'wbh-hero-number' + (credits && Number.isFinite(Number(credits.left)) && Number(credits.left) <= lowCredit ? ' low' : '') },
+            credits && Number.isFinite(Number(credits.left)) ? fmt(credits.left) : '—',
+            h('span', { className: 'wbh-hero-denom' }, credits && Number.isFinite(Number(credits.total)) ? ' / ' + fmt(credits.total) + ' 积分' : ' 积分未知'),
+          ),
+          h('div', { className: 'wbh-bar' }, h('i', { className: ratio * 100 < 10 ? 'low' : '', style: { width: (ratio * 100).toFixed(1) + '%' } })),
+          h(
+            'div',
+            { className: 'wbh-meta row' },
+            h('span', null, (credits && credits.planName) || '套餐未知'),
+            Number.isFinite(Number(credits === null || credits === undefined ? void 0 : credits.used)) ? h('span', null, '已用 ' + fmt(credits.used)) : null,
+            proxy.routingSummary ? h('span', { title: proxy.routingSummary }, proxy.routingSummary) : null,
+          ),
+        ),
   );
 }
 
-/** 区域列表：优先用服务端下发的，缺失时用内置默认（保证按钮一定出现）。 */
-exports.short = short;
-function regionList(regions) {
-  return Array.isArray(regions) && regions.length > 0
-    ? regions
-    : [
-        { id: 'cn', label: '中国大陆' },
-        { id: 'intl', label: '国际版 WorkBuddy' },
-        { id: 'global', label: 'CodeBuddy 全球站' },
-      ];
-}
-
-/** 区域徽标文案。 */
-exports.regionList = regionList;
-function REGION_LABEL(region) {
-  if (region === 'intl') return '国际版';
-  if (region === 'global') return '全球站';
-  return '国内版';
-}
-
-exports.REGION_LABEL = REGION_LABEL;
-function AccountCard(props) {
+/** 账号行：状态点 + 名字 + 剩余 + 到期 + 切换。 */
+function AccountRow(props) {
   const account = props.account;
   const credits = account.credits;
-  const ratio = credits && credits.total > 0 ? Math.max(0, Math.min(1, credits.left / credits.total)) : 0;
-  const disabled = props.busy === true;
+  const left = credits && Number.isFinite(Number(credits.left)) ? fmt(credits.left) : '—';
+  const expHours = Number(account.expiresInHours);
   return h(
     'div',
-    { className: 'wbh-card' + (account.active ? ' on' : '') },
+    { className: 'wbh-acc-row' + (account.active ? ' on' : '') + (account.broken ? ' broken' : '') },
+    h('span', { className: 'wbh-region-tag wbh-r-' + regionCls(account.region) }, REGION_LABEL[account.region] || account.region),
+    h('span', { className: 'wbh-acc-name', title: account.uid }, accountName(account)),
+    h('span', { className: 'wbh-acc-credit' + (account.broken ? ' low' : '') }, left),
+    h('span', { className: 'wbh-acc-exp' + (Number.isFinite(expHours) && expHours < 48 ? ' low' : '') }, Number.isFinite(expHours) ? expHours + 'h' : ''),
+    account.active
+      ? h(Pill, { tone: 'ok' }, '使用中')
+      : h('button', {
+          className: 'wbh-btn sm primary',
+          disabled: props.busy === true,
+          title: '写入 token.json + account-snapshot 并探针校验',
+          onClick: () => props.onSwitch(account.uid),
+        }, props.busyLabel === '切换中' ? '切换中…' : '切换'),
+  );
+}
+
+/** 最近请求迷你流：30 分钟小柱 + 最后 6 条。 */
+function MiniRequests(props) {
+  const React = getReact();
+  const [data, setData] = React.useState(null);
+  const busyRef = React.useRef(false);
+  const fetcher = props.onFetchRequests;
+
+  const load = React.useCallback(() => {
+    if (busyRef.current === true || typeof fetcher !== 'function') return Promise.resolve(null);
+    busyRef.current = true;
+    return Promise.resolve()
+      .then(fetcher)
+      .then((result) => { if (result !== null && result !== undefined) setData(result); })
+      .catch(() => {})
+      .finally(() => { busyRef.current = false; });
+  }, [fetcher]);
+
+  React.useEffect(() => { load(); }, [load]);
+  React.useEffect(() => {
+    const timer = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') load().catch(() => {});
+    }, 8000);
+    return () => clearInterval(timer);
+  }, [load]);
+
+  const requests = Array.isArray(data && data.requests) ? data.requests : [];
+  const now = Date.now();
+  const buckets = [];
+  for (let index = 29; index >= 0; index -= 1) {
+    const end = now - index * 60_000;
+    buckets.push({ start: end - 60_000, count: 0, fail: 0 });
+  }
+  for (const item of requests) {
+    const at = new Date(item.at).getTime();
+    if (!Number.isFinite(at)) continue;
+    for (const bucket of buckets) {
+      if (at >= bucket.start && at < bucket.start + 60_000) {
+        bucket.count += 1;
+        if (Number(item.status) >= 400) bucket.fail += 1;
+        break;
+      }
+    }
+  }
+  const maxCount = Math.max(1, ...buckets.map((bucket) => bucket.count));
+  const SERVED = { direct: '积分直连', wbipc: '中转', 'deepseek-key': 'key', 'quota-blocked': '冷却', 'upstream-error': '失败' };
+
+  return h(
+    'div',
+    { className: 'wbh-card' },
     h(
       'div',
       { className: 'wbh-card-head' },
-      h(Pill, { tone: account.region === 'cn' ? '' : 'info' }, REGION_LABEL(account.region)),
-      h('b', null, account.label || account.nickname || String(account.uid).slice(0, 8)),
-      account.active ? h(Pill, { tone: 'ok' }, '当前反代账号') : null,
-      account.broken ? h(Pill, { tone: 'bad' }, 'token 过期') : null,
-      credits && credits.left <= (props.lowCredit ?? 50) ? h(Pill, { tone: 'warn' }, '积分告警') : null,
+      h('span', { className: 'wbh-label' }, '实时请求'),
+      h('span', { className: 'wbh-spacer' }),
+      h('button', { className: 'wbh-btn ghost sm', onClick: props.onGoUsage }, '全部 →'),
     ),
-    h('div', { className: 'wbh-meta' }, 'uid ' + account.uid + ' · ' + (account.phone || account.type || '')),
     h(
       'div',
-      { className: 'wbh-meta' },
-      '来源 ' +
-        account.obtainedBy +
-        ' · token ' +
-        account.tokenMask +
-        ' · 到期 ' +
-        (account.expiresInHours === null || account.expiresInHours === undefined ? '?' : account.expiresInHours + 'h'),
-    ),
-    credits
-      ? h(
-          'div',
-          null,
-          h('div', { className: 'wbh-credit' }, fmt(credits.left), h('small', null, ' / ' + fmt(credits.total) + ' 积分')),
-          h('div', { className: 'wbh-bar' }, h('i', { className: ratio * 100 < 10 ? 'low' : '', style: { width: (ratio * 100).toFixed(1) + '%' } })),
-          h('div', { className: 'wbh-meta' }, '套餐 ' + (credits.planName || '—') + ' · 已用 ' + fmt(credits.used)),
-        )
-      : h('div', { className: 'wbh-meta' }, '积分未知（点「刷新积分」拉一次）'),
-    h(
-      'div',
-      { className: 'wbh-row' },
-      h(
-        'button',
-        {
-          className: 'wbh-btn primary',
-          disabled: account.active === true || disabled,
-          onClick: () => props.onSwitch(account.uid),
-        },
-        account.active ? '已启用' : '一键切换',
+      { className: 'wbh-flow mini' },
+      buckets.map((bucket, index) =>
+        h('i', {
+          key: index,
+          className: bucket.fail > 0 ? 'fail' : '',
+          style: { height: Math.max(1, Math.round((bucket.count / maxCount) * 24)) + 'px' },
+          title: bucket.count + ' 次/分' + (bucket.fail > 0 ? '（失败 ' + bucket.fail + '）' : ''),
+        }),
       ),
-      h('button', { className: 'wbh-btn', disabled, onClick: () => props.onRefresh(account.uid) }, '刷新积分'),
-      h('button', { className: 'wbh-btn', disabled, onClick: () => props.onRemove(account) }, '移除'),
     ),
+    requests.length === 0
+      ? h('div', { className: 'wbh-note' }, '暂无请求 —— 反代重启后缓冲清空，发起一次对话再看。')
+      : h(
+          'div',
+          { className: 'wbh-mini-list' },
+          requests.slice(0, 6).map((item, index) =>
+            h(
+              'div',
+              { className: 'wbh-mini-row', key: (item.at || '') + ':' + index, title: item.error || '' },
+              h('span', { className: 'wbh-mini-time' }, short(new Date(item.at).getTime())),
+              h('span', { className: 'wbh-mini-model' }, (item.requestedModel || '—') + (item.upstreamModel && item.upstreamModel !== item.requestedModel ? ' → ' + item.upstreamModel : '')),
+              h('span', { className: 'wbh-dim' }, SERVED[item.servedBy] || item.servedBy || '—'),
+              h('span', { className: 'wbh-mini-status ' + (Number(item.status) >= 400 ? 'bad' : 'ok') }, String(item.status ?? '—')),
+              h('span', { className: 'wbh-dim' }, item.ms !== null && item.ms !== undefined ? (Number(item.ms) / 1000).toFixed(1) + 's' : ''),
+            ),
+          ),
+        ),
   );
 }
 
-/**
- * 扫码登录卡片：微信扫码 → 自动入库 → 可选直接设为当前反代账号。
- * 二维码由 hub 后端渲染成 data URL，本组件只负责显示与轮询。
- */
-/**
- * 从 CodeBuddy（国际版客户端）直接读登录态，不需要扫码。
- * 状态由 /api/login/codebuddy/status 提供；导入时后端解密 state.vscdb。
- */
-exports.AccountCard = AccountCard;
+function OverviewTab(props) {
+  const state = props.state;
+  const proxy = state.proxy || {};
+  const sum = sumCredits(state.accounts);
+  const lowCredit = state.alarm ? Number(state.alarm.lowCredit) || 50 : 50;
+  const ordered = sortAccounts(state.accounts);
+  return h(
+    'div',
+    null,
+    proxy.aligned !== true
+      ? h('div', { className: 'wbh-alert' }, 'token 与 WorkBuddy 登录态不一致（' + (proxy.token && proxy.token.sub || '—') + ' / ' + (proxy.snapshot && proxy.snapshot.uid || '—') + '）：下次请求会触发约 2 分钟内存重扫，在下面列表点一次「切换」即对齐。')
+      : null,
+    proxy.health && proxy.health.up !== true
+      ? h('div', { className: 'wbh-alert bad' }, '反代离线（连续 ' + (proxy.health.attempts ?? '?') + ' 次失败）：' + (proxy.health.error || '不可达') + '。请求会全部失败，先起反代。')
+      : null,
+    h(
+      'div',
+      { className: 'wbh-grid-2' },
+      h(Hero, { state, onGoAdmin: props.onGoAdmin }),
+      h(
+        'div',
+        { className: 'wbh-card wbh-totals' },
+        h('span', { className: 'wbh-label' }, '全部账号'),
+        h(
+          'div',
+          { className: 'wbh-totals-row' },
+          h('b', { className: sum.left <= lowCredit ? 'low' : '' }, fmt(sum.left)),
+          h('span', { className: 'wbh-dim' }, '总剩余' + (sum.unknown > 0 ? ' · ' + sum.unknown + ' 个未知' : '')),
+        ),
+        h(
+          'div',
+          { className: 'wbh-totals-row' },
+          h('b', null, fmt(sum.used)),
+          h('span', { className: 'wbh-dim' }, '总已用'),
+        ),
+        h(
+          'div',
+          { className: 'wbh-totals-row' },
+          h('b', null, String(state.accounts.length)),
+          h('span', { className: 'wbh-dim' }, '账号'),
+        ),
+        h('div', { className: 'wbh-row' }, h('button', { className: 'wbh-btn sm', disabled: props.busy === true, onClick: props.onRefreshAll }, '刷新全部积分')),
+      ),
+    ),
+    h(
+      'div',
+      { className: 'wbh-card' },
+      h(
+        'div',
+        { className: 'wbh-card-head' },
+        h('span', { className: 'wbh-label' }, '账号与切换'),
+        h('span', { className: 'wbh-dim' }, '剩余 · 到期'),
+      ),
+      ordered.length === 0
+        ? h('div', { className: 'wbh-note' }, '还没有账号 —— 到「管理」页扫描或添加。')
+        : h('div', { className: 'wbh-acc-list' }, ordered.map((account) => h(AccountRow, { key: account.uid, account, busy: props.busy, busyLabel: props.busyLabel, onSwitch: props.onSwitch }))),
+      proxy.health && proxy.health.credit && proxy.health.credit.baseURL
+        ? h('div', { className: 'wbh-meta row' }, h('span', null, '出网 ' + hostOf(proxy.health.credit.baseURL)), h('span', null, '通道 ' + (proxy.health.credit.mode || '—')))
+        : null,
+    ),
+    h(MiniRequests, { onFetchRequests: props.onFetchRequests, onGoUsage: props.onGoUsage }),
+  );
+}
+
+exports.OverviewTab = OverviewTab;
+
+/* ══════════════════════════ 用量 ══════════════════════════ */
+
+function RequestsPanel(props) {
+  const React = getReact();
+  const [data, setData] = React.useState(null);
+  const [error, setError] = React.useState(null);
+  const [auto, setAuto] = React.useState(true);
+  const busyRef = React.useRef(false);
+  const fetcher = props.onFetchRequests;
+
+  const load = React.useCallback(() => {
+    if (busyRef.current === true || typeof fetcher !== 'function') return Promise.resolve(null);
+    busyRef.current = true;
+    return Promise.resolve()
+      .then(fetcher)
+      .then((result) => { if (result !== null && result !== undefined) { setData(result); setError(null); } })
+      .catch((failure) => setError(failure && failure.message ? failure.message : String(failure)))
+      .finally(() => { busyRef.current = false; });
+  }, [fetcher]);
+
+  React.useEffect(() => { load(); }, [load]);
+  React.useEffect(() => {
+    if (auto !== true) return undefined;
+    const timer = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') load().catch(() => {});
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [auto, load]);
+
+  const requests = Array.isArray(data && data.requests) ? data.requests : [];
+  const now = Date.now();
+  const recent5 = requests.filter((item) => now - new Date(item.at).getTime() <= 300_000);
+  const failed5 = recent5.filter((item) => Number(item.status) >= 400);
+  const avgMs = recent5.length > 0 ? Math.round(recent5.reduce((sum, item) => sum + (Number(item.ms) || 0), 0) / recent5.length) : 0;
+  const buckets = [];
+  for (let index = 29; index >= 0; index -= 1) {
+    const end = now - index * 60_000;
+    buckets.push({ start: end - 60_000, count: 0, fail: 0 });
+  }
+  for (const item of requests) {
+    const at = new Date(item.at).getTime();
+    if (!Number.isFinite(at)) continue;
+    for (const bucket of buckets) {
+      if (at >= bucket.start && at < bucket.start + 60_000) {
+        bucket.count += 1;
+        if (Number(item.status) >= 400) bucket.fail += 1;
+        break;
+      }
+    }
+  }
+  const maxCount = Math.max(1, ...buckets.map((bucket) => bucket.count));
+  const SERVED = { direct: '积分直连', wbipc: '积分中转', 'deepseek-key': 'key 通道', 'quota-blocked': '额度冷却', 'upstream-error': '上游失败' };
+  const servedTone = (item) => {
+    if (Number(item.status) >= 400 || item.servedBy === 'upstream-error' || item.servedBy === 'quota-blocked') return 'bad';
+    if (item.servedBy === 'deepseek-key') return 'warn';
+    return 'ok';
+  };
+
+  return { data, error, auto, setAuto, load, requests, recent5, failed5, avgMs, buckets, maxCount, SERVED, servedTone, now };
+}
+
+/** 用量 = 实时流量（反代视角）+ 30 天趋势（账本视角）。 */
+function UsageTab(props) {
+  const state = props.state;
+  const usage = state.usage;
+  const rq = RequestsPanel(props);
+  const totals = usage.sources.proxy.totals || {};
+  const days = usage.daily.slice(-30);
+  let maxReq = 1;
+  let maxCredit = 1;
+  for (const day of days) {
+    if (day.proxyRequests > maxReq) maxReq = day.proxyRequests;
+    if (day.workbuddyCredit > maxCredit) maxCredit = day.workbuddyCredit;
+  }
+  return h(
+    'div',
+    null,
+    h(
+      'div',
+      { className: 'wbh-tiles' },
+      tile('r5', fmt(rq.recent5.length, 0), '5 分钟请求'),
+      tile('f5', fmt(rq.failed5.length, 0), '5 分钟失败'),
+      tile('avg', rq.avgMs > 0 ? fmt(rq.avgMs, 0) + ' ms' : '—', '平均耗时'),
+      tile('treq', fmt(usage.today.proxyRequests, 0), '今日请求'),
+      tile('terr', fmt(usage.today.proxyErrors, 0), '今日失败'),
+      tile('tcredit', fmt(usage.today.workbuddyCredit), '今日积分消耗'),
+      tile('unexp', fmt(usage.today.unexplained), '未对账差额'),
+    ),
+    h(
+      'div',
+      { className: 'wbh-flow' },
+      rq.buckets.map((bucket, index) =>
+        h('i', {
+          key: index,
+          className: bucket.fail > 0 ? 'fail' : '',
+          style: { height: Math.max(1, Math.round((bucket.count / rq.maxCount) * 56)) + 'px' },
+          title: new Date(bucket.start).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) + ' · ' + bucket.count + ' 次' + (bucket.fail > 0 ? '（失败 ' + bucket.fail + '）' : ''),
+        }),
+      ),
+    ),
+    h('div', { className: 'wbh-flow-scale' }, h('span', null, '30 分钟前'), h('span', null, '峰值 ' + rq.maxCount + ' 次/分'), h('span', null, '现在')),
+    h(
+      'div',
+      { className: 'wbh-row' },
+      h('button', { className: 'wbh-btn sm', onClick: () => rq.load() }, '手动刷新'),
+      h('label', { className: 'wbh-note' },
+        h('input', { type: 'checkbox', checked: rq.auto, onChange: (event) => rq.setAuto(event.target.checked === true) }),
+        ' 自动刷新（4 秒）'),
+      rq.data !== null ? h('span', { className: 'wbh-dim' }, '缓冲 ' + fmt(rq.requests.length, 0) + ' 条') : null,
+    ),
+    rq.error !== null ? h('div', { className: 'wbh-alert bad' }, '读取失败：' + rq.error) : null,
+    rq.requests.length > 0
+      ? h(
+          'table',
+          { className: 'wbh-table' },
+          h('thead', null, h('tr', null,
+            h('th', null, '时间'), h('th', null, '模型'), h('th', null, '通道'), h('th', null, '状态'),
+            h('th', null, '耗时'), h('th', null, '输入/输出'), h('th', null, ''))),
+          h('tbody', null, rq.requests.slice(0, 50).map((item, index) =>
+            h('tr', { key: (item.at || '') + ':' + index, title: item.error || '' },
+              h('td', null, shortDay(new Date(item.at).getTime())),
+              h('td', { className: 'wbh-mono' }, (item.requestedModel || '—') + (item.upstreamModel && item.upstreamModel !== item.requestedModel ? ' → ' + item.upstreamModel : '')),
+              h('td', null, h(Pill, { tone: rq.servedTone(item) }, rq.SERVED[item.servedBy] || item.servedBy || '—')),
+              h('td', null, h(Pill, { tone: Number(item.status) >= 400 ? 'bad' : 'ok' }, String(item.status ?? '—'))),
+              h('td', null, item.ms !== null && item.ms !== undefined ? fmt(Number(item.ms) / 1000, 1) + 's' : '—'),
+              h('td', null, (item.inputTokens !== null && item.inputTokens !== undefined ? fmt(item.inputTokens, 0) : '—') + ' / ' + (item.outputTokens !== null && item.outputTokens !== undefined ? fmt(item.outputTokens, 0) : '—')),
+              h('td', null, item.stream === true ? h('span', { className: 'wbh-dim' }, 'SSE') : null),
+            ))),
+        )
+      : h('div', { className: 'wbh-note' }, '缓冲里还没有请求（反代重启后清空）。'),
+    h('div', { className: 'wbh-note' }, '通道：积分直连 / 积分中转 = WorkBuddy 席位额度；key 通道 = DeepSeek 官方 key（烧钱）；悬停失败行看原始错误。'),
+    h('div', { className: 'wbh-section' }, h('span', { className: 'wbh-label' }, '30 天趋势')),
+    h(
+      'div',
+      { className: 'wbh-chart' },
+      days.map((day) =>
+        h(
+          'div',
+          {
+            key: day.day,
+            className: 'wbh-col',
+            title: day.day + ' · 请求 ' + day.proxyRequests + ' · 失败 ' + day.proxyErrors + ' · 积分 ' + fmt(day.workbuddyCredit),
+          },
+          h('i', { className: 'credit', style: { height: Math.max(1, Math.round((day.workbuddyCredit / maxCredit) * 56)) + 'px' } }),
+          h('i', { style: { height: Math.max(1, Math.round((day.proxyRequests / maxReq) * 56)) + 'px' } }),
+        ),
+      ),
+    ),
+    h(
+      'div',
+      { className: 'wbh-note' },
+      '蓝=请求 · 黄=积分消耗 · 源 ' + (usage.sources.workbuddy.available ? '库✓' : '库✗') + ' / ' + (usage.sources.proxy.available ? '日志✓ ' + fmt(totals.requests || 0, 0) + ' 条' : '日志✗') + ' / 曲线 ' + usage.sources.curve.points + ' 点 · 30 天请求 ' + fmt(totals.requests || 0, 0),
+    ),
+    usage.today.unexplained > 0
+      ? h('div', { className: 'wbh-alert bad' }, '余额掉得比记账多 ' + fmt(usage.today.unexplained) + ' 积分：可能有别处（手机端/网页版）也在用这个号。')
+      : null,
+    (usage.recentMessages || []).length > 0
+      ? h(
+          'table',
+          { className: 'wbh-table' },
+          h('thead', null, h('tr', null, h('th', null, '时间'), h('th', null, '积分'), h('th', null, '模型'), h('th', null, '会话'))),
+          h('tbody', null, usage.recentMessages.slice(0, 10).map((item, index) =>
+            h('tr', { key: (item.sessionId || '') + ':' + index },
+              h('td', null, shortDay(item.at)),
+              h('td', null, fmt(item.credit)),
+              h('td', null, item.model || '—'),
+              h('td', { className: 'wbh-dim' }, (item.title || item.sessionId || '').slice(0, 18))),
+          )),
+        )
+      : null,
+  );
+}
+
+exports.UsageTab = UsageTab;
+
+/* ══════════════════════════ 管理 ══════════════════════════ */
+
+/** 从 CodeBuddy 读国际版登录态。 */
 function CodebuddyCard(props) {
   const React = getReact();
   const [status, setStatus] = React.useState(null);
@@ -527,10 +964,7 @@ function CodebuddyCard(props) {
         if (result === null) return;
         const name = result.account?.label || result.account?.nickname || result.account?.uid;
         const ok = result.probe?.ok === true;
-        setMessage(
-          '已导入 ' + name + (ok ? '（探针通过，剩余 ' + Number(result.probe.left ?? 0).toFixed(2) + ' 积分）' : '（探针未通过：' + (result.probe?.error ?? '未知') + '）') +
-          (result.upstream?.ok ? '，反代已切到 ' + result.upstream.baseURL : ''),
-        );
+        setMessage('已导入 ' + name + (ok ? '（探针通过，剩余 ' + Number(result.probe.left ?? 0).toFixed(2) + ' 积分）' : '（探针未通过：' + (result.probe?.error ?? '未知') + '）') + (result.upstream?.ok ? '，反代已切到 ' + result.upstream.baseURL : ''));
       })
       .catch((error) => setMessage('导入失败：' + (error && error.message ? error.message : String(error))))
       .finally(() => setBusy(false));
@@ -539,30 +973,28 @@ function CodebuddyCard(props) {
   const available = status !== null && status.available === true;
   return h(
     'div',
-    { className: 'wbh-qr-card' },
-    h('div', { className: 'wbh-qr-head' },
-      h('b', null, '从 CodeBuddy 读取国际版账号'),
-      h('span', { className: 'wbh-meta' }, '直接读本地客户端已登录的账号，不用扫码')),
+    null,
     status === null
       ? h('div', { className: 'wbh-note' }, '检测中…')
       : available
-        ? h('div', { className: 'wbh-note' },
-            '已找到：' + (status.nickname || status.uid) + '（' + (status.domain || '国际版') + '）')
+        ? h('div', { className: 'wbh-note' }, '已找到：' + (status.nickname || status.uid) + '（' + (status.domain || '国际版') + '）')
         : h('div', { className: 'wbh-note' }, '不可用：' + (status.reason || '请在 CodeBuddy 客户端登录后再试')),
     message.length > 0 ? h('div', { className: 'wbh-note' }, message) : null,
-    h('div', { className: 'wbh-row' },
-      h('button', { className: 'wbh-btn primary', disabled: busy || !available || props.busy === true, onClick: doImport },
-        busy ? '读取中…' : '读取并保存'),
-      h('button', { className: 'wbh-btn', disabled: busy, onClick: probe }, '重新检测'),
+    h(
+      'div',
+      { className: 'wbh-row' },
+      h('button', { className: 'wbh-btn primary sm', disabled: busy || !available || props.busy === true, onClick: doImport }, busy ? '读取中…' : '读取并保存'),
+      h('button', { className: 'wbh-btn sm', disabled: busy, onClick: probe }, '重新检测'),
       h('label', { className: 'wbh-note' },
         h('input', { type: 'checkbox', checked: makeActive, onChange: (event) => setMakeActive(event.target.checked === true) }),
-        ' 保存后立即设为当前反代账号')),
-    h('div', { className: 'wbh-note' },
-      '只读 CodeBuddy 的本地登录状态（AES-GCM 解密 + DPAPI 取密钥），不改动客户端本身。'),
+        ' 保存后设为当前反代账号'),
+    ),
   );
 }
 
 exports.CodebuddyCard = CodebuddyCard;
+
+/** 微信扫码卡。 */
 function QrLoginCard(props) {
   const React = getReact();
   const [qr, setQr] = React.useState(null);
@@ -571,11 +1003,10 @@ function QrLoginCard(props) {
   const [makeActive, setMakeActive] = React.useState(true);
   const [region, setRegion] = React.useState(props.defaultRegion || 'cn');
   const regionRef = React.useRef(region);
-
-  regionRef.current = region;
   const timerRef = React.useRef(null);
   const stateRef = React.useRef({ makeActive });
 
+  regionRef.current = region;
   stateRef.current.makeActive = makeActive;
 
   const stop = () => {
@@ -611,7 +1042,7 @@ function QrLoginCard(props) {
               stop();
               if (polled.status === 'ready') {
                 setStatus('ready');
-                setMessage('已保存：' + (polled.account.label || polled.account.nickname || polled.account.uid) + (polled.switchError ? '（切换失败：' + polled.switchError + '）' : stateRef.current.makeActive ? '，并已设为当前账号' : ''));
+                setMessage('已保存：' + (polled.account.label || polled.account.nickname || polled.account.uid));
                 setQr(null);
                 return;
               }
@@ -637,322 +1068,197 @@ function QrLoginCard(props) {
       });
   };
 
+  const regions = Array.isArray(props.regions) && props.regions.length > 0
+    ? props.regions
+    : [
+        { id: 'cn', label: '中国大陆' },
+        { id: 'intl', label: '国际版' },
+        { id: 'global', label: '全球站' },
+      ];
+
   return h(
     'div',
-    { className: 'wbh-qr-card' },
-    h('div', { className: 'wbh-qr-head' },
-      h('b', null, '扫码添加账号'),
-      h('span', { className: 'wbh-meta' }, '微信扫码授权，自动保存到 hub')),
-    h('div', { className: 'wbh-row' },
-      h('span', { className: 'wbh-meta' }, '区域'),
-      ...regionList(props.regions).map((item) =>
-        h('button', {
-          key: item.id,
-          className: 'wbh-btn' + (region === item.id ? ' primary' : ''),
-          onClick: () => setRegion(item.id),
-        }, item.label))),
-    region === 'cn'
-      ? null
-      : h('div', { className: 'wbh-note' }, '国际版与国内版账号、积分互不通用：扫码后在 ' + (region === 'intl' ? 'www.workbuddy.ai' : 'www.codebuddy.ai') + ' 侧使用。'),
+    null,
+    h(
+      'div',
+      { className: 'wbh-row' },
+      h('span', { className: 'wbh-dim' }, '区域'),
+      ...regions.map((item) =>
+        h('button', { key: item.id, className: 'wbh-btn sm' + (region === item.id ? ' primary' : ''), onClick: () => setRegion(item.id) }, item.label)),
+    ),
     qr === null
-      ? h('div', { className: 'wbh-qr-placeholder' }, status === 'loading' ? '正在生成二维码…' : '点下面的按钮获取二维码')
+      ? h('div', { className: 'wbh-qr-placeholder' }, status === 'loading' ? '正在生成二维码…' : '点下面按钮获取二维码')
       : h('img', { className: 'wbh-qr-img', src: qr.qrDataUrl, alt: '微信扫码登录二维码', width: 200, height: 200 }),
-    message.length > 0
-      ? h('div', { className: status === 'error' ? 'wbh-err' : 'wbh-note' }, message)
-      : null,
-    h('div', { className: 'wbh-row' },
-      h('button', { className: 'wbh-btn primary', disabled: props.busy === true || status === 'loading', onClick: begin },
-        qr === null ? (status === 'expired' ? '重新获取二维码' : '获取二维码') : '刷新二维码'),
+    message.length > 0 ? h('div', { className: status === 'error' ? 'wbh-alert bad' : 'wbh-note' }, message) : null,
+    h(
+      'div',
+      { className: 'wbh-row' },
+      h('button', { className: 'wbh-btn primary sm', disabled: props.busy === true || status === 'loading', onClick: begin }, qr === null ? (status === 'expired' ? '重新获取' : '获取二维码') : '刷新二维码'),
       h('label', { className: 'wbh-note' },
         h('input', { type: 'checkbox', checked: makeActive, onChange: (event) => setMakeActive(event.target.checked === true) }),
-        ' 保存后立即设为当前反代账号')),
-    h('div', { className: 'wbh-note' },
-      '扫码后会先用探针验证 token，通过才写入 token.json；验证失败时账号仍会保存，可稍后手动切换。'),
+        ' 保存后设为当前反代账号'),
+    ),
   );
 }
 
 exports.QrLoginCard = QrLoginCard;
-function AccountsTab(props) {
-  const state = props.state;
-  const proxy = state.proxy;
-  return h(
-    'div',
-    null,
-    h(CodebuddyCard, {
-      busy: props.busy,
-      onCodebuddyStatus: props.onCodebuddyStatus,
-      onImportCodebuddy: props.onImportCodebuddy,
-    }),
-    h(QrLoginCard, {
-      busy: props.busy,
-      regions: props.state.regions,
-      defaultRegion: props.defaultRegion,
-      onStartQr: props.onStartQr,
-      onPollQr: props.onPollQr,
-    }),
-    state.accounts.length === 0
-      ? h('div', { className: 'wbh-note' }, '还没有账号。用上面的扫码添加，或到「登录」页扫描当前 WorkBuddy 登录态、粘贴 token。')
-      : h(
-          'div',
-          { className: 'wbh-cards' },
-          state.accounts.map((account) =>
-            h(AccountCard, {
-              key: account.uid,
-              account,
-              busy: props.busy,
-              lowCredit: state.alarm ? state.alarm.lowCredit : 50,
-              onSwitch: props.onSwitch,
-              onRefresh: props.onRefresh,
-              onRemove: props.onRemove,
-              onSetRegion: props.onSetRegion,
-            }),
-          ),
-        ),
-    h(
-      'div',
-      { className: 'wbh-note' },
-      proxy.aligned
-        ? 'token.json 与 WorkBuddy 登录态一致（' + (proxy.snapshot.nickname || proxy.snapshot.uid || '—') + '），反代不会触发重扫。'
-        : '不一致：token.json sub=' +
-            (proxy.token.sub || '—') +
-            ' / snapshot uid=' +
-            (proxy.snapshot.uid || '—') +
-            '，反代会先重扫内存（约 2 分钟失败窗口）。',
-    ),
-    h(
-      'div',
-      { className: 'wbh-note' },
-      'hub 数据目录 ' + (state.hub ? state.hub.home : '—') + ' · 面板端口 ' + (state.hub ? state.hub.port : '—'),
-    ),
-  );
-}
 
-exports.AccountsTab = AccountsTab;
-function CreditsTab(props) {
-  const state = props.state;
-  const credits = state.credits;
-  const checkin = state.checkin;
-  if (!credits) return h('div', { className: 'wbh-note' }, '暂无积分数据，先点右上角「刷新」。');
-  const ratio = credits.total > 0 ? Math.max(0, Math.min(1, credits.left / credits.total)) : 0;
+/** 粘贴 token 导入。 */
+function PasteCard(props) {
+  const React = getReact();
+  const [region, setRegion] = React.useState('cn');
+  const [makeActive, setMakeActive] = React.useState(false);
+  const ref = React.useRef(null);
+  const regions = Array.isArray(props.regions) && props.regions.length > 0
+    ? props.regions
+    : [{ id: 'cn', label: '中国大陆' }, { id: 'intl', label: '国际版' }, { id: 'global', label: '全球站' }];
   return h(
     'div',
     null,
     h(
       'div',
-      { className: 'wbh-tiles' },
-      tile('left', fmt(credits.left), '剩余积分'),
-      tile('total', fmt(credits.total), '周期总量'),
-      tile('used', fmt(credits.used), '本期已用'),
-      tile('plan', credits.planName || '—', credits.isPaidUser ? '付费套餐' : '免费套餐'),
+      { className: 'wbh-row' },
+      h('span', { className: 'wbh-dim' }, '区域'),
+      ...regions.map((item) =>
+        h('button', { key: item.id, className: 'wbh-btn sm' + (region === item.id ? ' primary' : ''), onClick: () => setRegion(item.id) }, item.label)),
     ),
-    h('div', { className: 'wbh-note' }, '当前账号总量进度 ' + (ratio * 100).toFixed(1) + '%'),
-    h('div', { className: 'wbh-bar', style: { marginTop: 4 } }, h('i', { className: ratio * 100 < 10 ? 'low' : '', style: { width: (ratio * 100).toFixed(1) + '%' } })),
+    h('textarea', { className: 'wbh-textarea', ref, placeholder: 'eyJhbGciOi... 或 Bearer eyJhbGciOi...' }),
     h(
       'div',
-      { style: { marginTop: 14 } },
-      h('table', { className: 'wbh-table' },
-        h('thead', null, h('tr', null, h('th', null, '分组'), h('th', null, '总量'), h('th', null, '剩余'), h('th', null, '已用'), h('th', null, '进度'))),
-        h('tbody', null, (credits.groups || []).map((group) => {
-          const groupRatio = group.total > 0 ? Math.max(0, Math.min(1, group.left / group.total)) : 0;
-          return h('tr', { key: group.kind },
-            h('td', null, group.name || group.kind),
-            h('td', null, fmt(group.total)),
-            h('td', null, fmt(group.left)),
-            h('td', null, fmt(group.used)),
-            h('td', { style: { width: 120 } }, h('div', { className: 'wbh-bar' }, h('i', { className: groupRatio * 100 < 10 ? 'low' : '', style: { width: (groupRatio * 100).toFixed(1) + '%' } }))));
-        })),
-      ),
-    ),
-    (credits.packages || []).length === 0
-      ? null
-      : h(
-          'div',
-          { className: 'wbh-note' },
-          '积分包：' + credits.packages.map((item) => item.code.slice(-8) + ' ' + fmt(item.left) + '/' + fmt(item.total)).join(' · '),
-        ),
-    checkin
-      ? h(
-          'div',
-          { className: 'wbh-checkin' },
-          h(Pill, { tone: checkin.todayCheckedIn ? 'ok' : 'warn' }, checkin.todayCheckedIn ? '今日已签' : '今日未签'),
-          h('span', { className: 'wbh-note', style: { marginLeft: 8 } },
-            '连续 ' + checkin.streakDays + ' 天 · 今日 +' + fmt(checkin.todayCredit) + ' · 累计签到奖励 ' + fmt(checkin.totalCredits)),
-        )
-      : h('div', { className: 'wbh-note' }, '签到状态不可用（当前账号 token 失效或接口未返回）'),
-  );
-}
-
-exports.CreditsTab = CreditsTab;
-function UsageTab(props) {
-  const usage = props.state.usage;
-  const days = usage.daily.slice(-30);
-  let maxReq = 1;
-  let maxCredit = 1;
-  for (const day of days) {
-    if (day.proxyRequests > maxReq) maxReq = day.proxyRequests;
-    if (day.workbuddyCredit > maxCredit) maxCredit = day.workbuddyCredit;
-  }
-  const totals = usage.sources.proxy.totals || {};
-  return h(
-    'div',
-    null,
-    h(
-      'div',
-      { className: 'wbh-tiles' },
-      tile('credit', fmt(usage.today.workbuddyCredit), '今日 WorkBuddy 积分'),
-      tile('loss', fmt(usage.today.curveLoss), '今日余额净减少'),
-      tile('req', fmt(usage.today.proxyRequests, 0), '今日反代请求'),
-      tile('err', fmt(usage.today.proxyErrors, 0), '今日失败'),
-      tile('unexplained', fmt(usage.today.unexplained), '未对账差额'),
-      tile('total30', fmt(totals.requests || 0, 0), '30 天请求总量'),
-    ),
-    h(
-      'div',
-      { className: 'wbh-chart' },
-      days.map((day) =>
-        h(
-          'div',
-          {
-            key: day.day,
-            className: 'wbh-col',
-            title:
-              day.day +
-              ' · 请求 ' + day.proxyRequests +
-              ' · 失败 ' + day.proxyErrors +
-              ' · 积分 ' + fmt(day.workbuddyCredit) +
-              ' · 输入 ' + fmt(day.proxyInputTokens, 0),
-          },
-          h('i', { className: 'credit', style: { height: Math.max(1, Math.round((day.workbuddyCredit / maxCredit) * 56)) + 'px' } }),
-          h('i', { style: { height: Math.max(1, Math.round((day.proxyRequests / maxReq) * 56)) + 'px' } }),
-        ),
-      ),
-    ),
-    h(
-      'div',
-      { className: 'wbh-note' },
-      '蓝=反代请求 · 黄=WorkBuddy 积分 · 源：' +
-        (usage.sources.workbuddy.available ? '库✓' : '库✗(' + usage.sources.workbuddy.reason + ')') +
-        ' / ' +
-        (usage.sources.proxy.available ? '日志✓' : '日志✗(' + usage.sources.proxy.reason + ')') +
-        ' / 曲线 ' + usage.sources.curve.points + ' 点',
-    ),
-    usage.today.unexplained > 0
-      ? h('div', { className: 'wbh-err' }, '余额掉得比记账多 ' + fmt(usage.today.unexplained) + ' 积分：可能有别处（手机端/网页版）也在用这个号。')
-      : null,
-    h(
-      'table',
-      { className: 'wbh-table', style: { marginTop: 12 } },
-      h('thead', null, h('tr', null, h('th', null, '时间'), h('th', null, '积分'), h('th', null, '模型'), h('th', null, '会话'))),
-      h('tbody', null,
-        usage.recentMessages.length === 0
-          ? h('tr', null, h('td', { colSpan: 4, className: 'wbh-note' }, '无记录'))
-          : usage.recentMessages.slice(0, 20).map((item, index) =>
-              h('tr', { key: item.sessionId + ':' + index },
-                h('td', null, short(item.at)),
-                h('td', null, fmt(item.credit)),
-                h('td', null, item.model || '—'),
-                h('td', null, (item.title || item.sessionId || '').slice(0, 16))),
-            )),
-    ),
-  );
-}
-
-exports.UsageTab = UsageTab;
-function LoginTab(props) {
-  const refs = getReact().useRef(null);
-  const [pasteRegion, setPasteRegion] = getReact().useState('cn');
-  const activeRef = getReact().useRef(null);
-  const pastedRef = getReact().useRef(null);
-  void refs;
-  const busy = props.busy === true;
-  return h(
-    'div',
-    null,
-    h('div', { className: 'wbh-note' }, 'L0 · 扫描当前 WorkBuddy 登录态（只读进程内存，约 20–120 秒）'),
-    h('div', { className: 'wbh-row' },
-      h('button', { className: 'wbh-btn primary', disabled: busy, onClick: props.onScan }, busy ? '处理中…' : '扫描当前登录')),
-    h('div', { className: 'wbh-note', style: { marginTop: 16 } }, 'L1 · 粘贴 token（JWT 或 Bearer …）'),
-    h('div', { className: 'wbh-row' },
-      h('span', { className: 'wbh-meta' }, '区域'),
-      ...regionList(props.regions).map((item) =>
-        h('button', {
-          key: item.id,
-          className: 'wbh-btn' + (pasteRegion === item.id ? ' primary' : ''),
-          onClick: () => setPasteRegion(item.id),
-        }, item.label))),
-    h('textarea', { className: 'wbh-textarea', ref: pastedRef, placeholder: 'eyJhbGciOi... 或 Bearer eyJhbGciOi...' }),
-    h('div', { className: 'wbh-row' },
+      { className: 'wbh-row' },
       h('button', {
-        className: 'wbh-btn primary',
-        disabled: busy,
+        className: 'wbh-btn primary sm',
+        disabled: props.busy === true,
         onClick: () => {
-          const value = pastedRef.current ? String(pastedRef.current.value).trim() : '';
+          const value = ref.current ? String(ref.current.value).trim() : '';
           if (value.length === 0) return;
-          pastedRef.current.value = '';
-          props.onPaste(value, activeRef.current ? activeRef.current.checked === true : false, pasteRegion);
+          ref.current.value = '';
+          props.onPaste(value, makeActive, region);
         },
       }, '导入'),
-      h('label', { className: 'wbh-note' }, h('input', { type: 'checkbox', ref: activeRef }), ' 同时设为反代账号')),
-    h('div', { className: 'wbh-note', style: { marginTop: 16 } },
-      'L2 · 完整登录页（登录完成后回来点 L0 收口）：',
-      h('a', { href: props.loginUrl || '/dsh-hub/login', target: '_blank', rel: 'noreferrer' }, ' 打开 DSH Hub 登录页')),
-    h('div', { className: 'wbh-note' },
-      '说明：L0 只读内存，不改任何登录态；L1 的 token 只在 hub 本地落盘（0600）。'),
+      h('label', { className: 'wbh-note' }, h('input', { type: 'checkbox', checked: makeActive, onChange: (event) => setMakeActive(event.target.checked === true) }), ' 同时设为反代账号'),
+    ),
   );
 }
 
-exports.LoginTab = LoginTab;
-function DiagnosticTab(props) {
+exports.PasteCard = PasteCard;
+
+/** 账号维护行：标签 / 区域 / 移除。 */
+function MaintainRow(props) {
+  const React = getReact();
+  const [label, setLabel] = React.useState(props.account.label || '');
+  const account = props.account;
+  return h(
+    'div',
+    { className: 'wbh-acc-row maintain' },
+    h('span', { className: 'wbh-region-tag wbh-r-' + regionCls(account.region) }, REGION_LABEL[account.region] || account.region),
+    h('span', { className: 'wbh-acc-name', title: account.uid }, accountName(account) + (account.active ? '（当前）' : '')),
+    h('input', { className: 'wbh-input wbh-maintain-label', value: label, placeholder: '标签', onChange: (event) => setLabel(event.target.value) }),
+    h('button', { className: 'wbh-btn sm', disabled: props.busy === true, onClick: () => props.onLabel(account.uid, label) }, '存标签'),
+    h('select', {
+      className: 'wbh-select',
+      value: account.region || 'cn',
+      onChange: (event) => props.onSetRegion(account.uid, event.target.value),
+    }, [{ id: 'cn', label: '国内' }, { id: 'intl', label: '国际' }, { id: 'global', label: '全球' }].map((item) =>
+      h('option', { key: item.id, value: item.id }, item.label))),
+    h('button', { className: 'wbh-btn sm danger', disabled: props.busy === true, onClick: () => props.onRemove(account) }, '移除'),
+  );
+}
+
+exports.MaintainRow = MaintainRow;
+
+/** 系统状态（诊断的精简版）。 */
+function StatusCard(props) {
   const state = props.state;
-  const proxy = state.proxy;
+  const proxy = state.proxy || {};
   const health = proxy.health || {};
   const usage = state.usage;
-  const upstream = state.upstreamAccounts || { available: false, reason: 'missing' };
-  const row = (key, label, value) => h('tr', { key }, h('td', null, label), h('td', null, value));
+  const row = (key, label, ok, value) =>
+    h(
+      'div',
+      { className: 'wbh-status-row', key },
+      h('span', { className: 'wbh-status-label' }, label),
+      ok === null ? h('span', { className: 'wbh-dim' }, value) : h(Dot, { tone: ok ? 'ok' : 'bad' }),
+      ok === null ? null : h('span', { className: ok ? '' : 'wbh-bad-text' }, value),
+    );
+  return h(
+    'div',
+    { className: 'wbh-card' },
+    h('div', { className: 'wbh-card-head' }, h('span', { className: 'wbh-label' }, '系统状态')),
+    h(
+      'div',
+      { className: 'wbh-status-list' },
+      row('proxy', '反代 8787', health.up === true, health.up === true ? '在线 · ' + (health.latencyMs ?? '?') + 'ms' : '离线（连续 ' + (health.attempts ?? '?') + ' 次）' + (health.error ? ' · ' + health.error : '')),
+      row('egress', '出网点', health.up === true, (health.credit && health.credit.baseURL ? hostOf(health.credit.baseURL) + '（' + (REGION_LABEL[hostRegionOf(health.credit.baseURL)] || proxy.upstreamRegion || '—') + '）' : '—')),
+      row('align', '账号对齐', proxy.aligned === true, proxy.aligned === true ? '一致' : '不一致：token=' + (proxy.token && proxy.token.sub || '—').slice(0, 8) + ' / snapshot=' + ((proxy.snapshot && proxy.snapshot.uid) || '—').slice(0, 8)),
+      row('datasource', '数据源', usage.sources.workbuddy.available && usage.sources.proxy.available, (usage.sources.workbuddy.available ? '库✓' : '库✗') + ' / ' + (usage.sources.proxy.available ? '日志✓' : '日志✗') + ' / 曲线 ' + usage.sources.curve.points + ' 点'),
+      row('tokenfile', 'token 文件', null, proxy.tokenFile || '—'),
+      row('hub', 'hub', null, (state.hub ? state.hub.home : '—') + ' · 采样 ' + shortDay(state.at)),
+    ),
+  );
+}
+
+exports.StatusCard = StatusCard;
+
+function hostRegionOf(url) {
+  try {
+    const host = new URL(url).host;
+    if (host.endsWith('codebuddy.ai')) return 'global';
+    if (host.endsWith('workbuddy.ai')) return 'intl';
+    return 'cn';
+  } catch {
+    return '';
+  }
+}
+
+function AdminTab(props) {
+  const state = props.state;
   return h(
     'div',
     null,
-    h('table', { className: 'wbh-table' },
-      h('tbody', null,
-        row('proxy', '反代' + (proxy.url ? ' · ' + proxy.url : ''), health.up ? h(Pill, { tone: 'ok' }, '在线') : h(Pill, { tone: 'bad' }, '离线 ' + (health.error || ''))),
-        row('mode', '通道', h('span', null, (health.credit && health.credit.mode) || '—', health.credit && health.credit.direct ? ' · direct' : '', health.credit && health.credit.fallbackToKey === false ? '' : ' · 可回落 key')),
-        row('models', '模型', h('span', { className: 'wbh-meta' }, (health.models || []).join(' ') || '—')),
-        row('align', '账号对齐', proxy.aligned ? h(Pill, { tone: 'ok' }, 'yes') : h(Pill, { tone: 'warn' }, 'no')),
-        row('sub', 'token.json sub', h('span', { className: 'wbh-meta' }, proxy.token.sub || (proxy.token.present ? '不可解析' : '文件缺失'))),
-        row('snap', 'snapshot uid', h('span', { className: 'wbh-meta' }, proxy.snapshot.uid || '缺失')),
-        row('tokenfile', 'token 文件', h('span', { className: 'wbh-meta' }, proxy.tokenFile || '—')),
-        row('accounts', '账号数', String(state.accounts.length)),
-        row('upstream', '上游账号接口', upstream.available ? h(Pill, { tone: 'ok' }, '可用 ×' + (upstream.accounts || []).length) : h(Pill, { tone: 'bad' }, '不可用 — ' + upstream.reason)),
-        row('db', 'WorkBuddy 库', usage.sources.workbuddy.available ? h(Pill, { tone: 'ok' }, '可用') : h(Pill, { tone: 'bad' }, '不可用 — ' + usage.sources.workbuddy.reason)),
-        row('logs', '反代日志', usage.sources.proxy.available ? h(Pill, { tone: 'ok' }, '可用 · ' + fmt((usage.sources.proxy.totals || {}).requests || 0, 0) + ' 请求') : h(Pill, { tone: 'bad' }, '不可用 — ' + usage.sources.proxy.reason)),
-        row('curve', '余额曲线', usage.sources.curve.points + ' 点（每 5 分钟一次，30 天窗口）'),
-        row('checkin', '签到接口', state.checkin ? h(Pill, { tone: 'ok' }, '可用 · streak ' + state.checkin.streakDays) : h(Pill, { tone: 'warn' }, '无数据')),
-        row('hub', 'hub 目录', h('span', { className: 'wbh-meta' }, state.hub ? state.hub.home : '—')),
-        row('at', '状态采样', short(state.at)),
+    h(
+      'div',
+      { className: 'wbh-card' },
+      h('div', { className: 'wbh-card-head' }, h('span', { className: 'wbh-label' }, '添加账号')),
+      h(
+        'div',
+        { className: 'wbh-row' },
+        h('button', { className: 'wbh-btn primary', disabled: props.busy === true, onClick: props.onScan }, props.busyLabel === '扫描中' ? '扫描中…' : '扫描当前登录（全量入库）'),
+        h('button', { className: 'wbh-btn', disabled: props.busy === true, title: '不扫内存，读上次扫描留下的 mem-tokens.json 快速入库', onClick: props.onScanAll }, '快速入库（读缓存）'),
+      ),
+      h('div', { className: 'wbh-note' }, '只读进程内存，约 20–120 秒；一次收进所有本机登录过的账号，不切走当前反代账号。'),
+      h(
+        'div',
+        { className: 'wbh-collapse-stack' },
+        h(Collapse, { title: '粘贴 token', hint: 'JWT / Bearer' }, h(PasteCard, { regions: props.regions, busy: props.busy, onPaste: props.onPaste })),
+        h(Collapse, { title: '微信扫码添加', hint: '自动入库' }, h(QrLoginCard, { regions: props.regions, defaultRegion: 'cn', busy: props.busy, onStartQr: props.onStartQr, onPollQr: props.onPollQr })),
+        h(Collapse, { title: '读取 CodeBuddy 国际号', hint: '本地登录态直读' }, h(CodebuddyCard, { busy: props.busy, onCodebuddyStatus: props.onCodebuddyStatus, onImportCodebuddy: props.onImportCodebuddy })),
       ),
     ),
-    proxy.aligned
-      ? null
-      : h('div', { className: 'wbh-err' }, 'token.json 与 snapshot 不一致：下一次请求会触发约 2 分钟的内存重扫。到「账号」页点一次「一键切换」即对齐。'),
-    h('div', { className: 'wbh-note' },
-      '诊断口径：反代在线 = 配置的 proxy.baseURL/healthz 可达；账号对齐 = token.json.sub 与 snapshot.primary.uid 相等；数据源可用性只看本地文件/接口能否打开，不影响页面其它部分。'),
+    h(
+      'div',
+      { className: 'wbh-card' },
+      h('div', { className: 'wbh-card-head' }, h('span', { className: 'wbh-label' }, '账号维护')),
+      (state.accounts || []).length === 0
+        ? h('div', { className: 'wbh-note' }, '还没有账号。')
+        : h('div', { className: 'wbh-acc-list' }, sortAccounts(state.accounts).map((account) =>
+            h(MaintainRow, { key: account.uid, account, busy: props.busy, onLabel: props.onLabel, onSetRegion: props.onSetRegion, onRemove: props.onRemove }))),
+    ),
+    h(StatusCard, { state }),
   );
 }
 
-exports.DiagnosticTab = DiagnosticTab;
+exports.AdminTab = AdminTab;
+
 const TABS = [
-  { id: 'accounts', label: '账号', component: AccountsTab },
-  { id: 'credits', label: '积分', component: CreditsTab },
-  { id: 'usage', label: '消耗', component: UsageTab },
-  { id: 'login', label: '登录', component: LoginTab },
-  { id: 'diag', label: '诊断', component: DiagnosticTab },
+  { id: 'overview', label: '总览', component: OverviewTab },
+  { id: 'usage', label: '用量', component: UsageTab },
+  { id: 'admin', label: '管理', component: AdminTab },
 ];
 
 exports.TABS = TABS;
-exports.GroupRow = GroupRow;
 
   };
-
   __defs["meta.js"] = function (require, module, exports) {
 /**
  * 槽元数据（单一来源）：侧栏那条的 id 必须等于主区域面板的 key。
@@ -974,232 +1280,346 @@ exports.default = { PANEL_ID, PANEL_NAME, PANEL_ORDER, PANEL_LABEL, PANEL_ROUTE 
   };
 
   __defs["app.css.js"] = function (require, module, exports) {
-/** 由 build.mjs 从 app.css 自动生成，请勿手改。 */
+/** 由 splice-v2.mjs 从 app.css 生成，请勿手改。 */
 const CSS = [
-  "/* WB Hub 面板样式。\n",
-  "   视觉沿用 wb-hub/src/ui.mjs 的调色板（暗色优先，跟随宿主 --dsw-* 变量，缺失时回落到原值）。 */\n",
+  "/* DSH Hub UI v2 — 拼接前由 splice-v2.mjs 生成 app.css.js。\n",
+  "   设计语言：Linear/Vercel 控制台 —— 安静的外壳、醒目的数据。 */\n",
   "\n",
   ".wbh-root {\n",
-  "  --wbh-fg: var(--dsw-fg, #e7ecf3);\n",
-  "  --wbh-bg: var(--dsw-bg, #0f1115);\n",
-  "  --wbh-bg-2: var(--dsw-bg-2, #171a21);\n",
-  "  --wbh-line: var(--dsw-line, #2a3140);\n",
-  "  --wbh-dim: #8b96a8;\n",
-  "  --wbh-ok: #35c48a;\n",
+  "  --wbh-fg: var(--dsw-fg, #e8edf5);\n",
+  "  --wbh-bg: var(--dsw-bg, #0d0f13);\n",
+  "  --wbh-bg-2: var(--dsw-bg-2, #14161c);\n",
+  "  --wbh-bg-3: rgba(255, 255, 255, 0.035);\n",
+  "  --wbh-line: var(--dsw-line, #262b35);\n",
+  "  --wbh-dim: #9199a9;\n",
+  "  --wbh-faint: #6b7383;\n",
+  "  --wbh-ok: #3dd68c;\n",
   "  --wbh-warn: #f0b429;\n",
-  "  --wbh-bad: #ef5b5b;\n",
-  "  --wbh-accent: #4c8dff;\n",
+  "  --wbh-bad: #f4574d;\n",
+  "  --wbh-accent: #5b8def;\n",
+  "  --wbh-cn: #2fd6a8;\n",
+  "  --wbh-intl: #a78bfa;\n",
+  "  --wbh-global: #60a5fa;\n",
   "\n",
   "  display: flex;\n",
   "  flex-direction: column;\n",
   "  height: 100%;\n",
   "  min-height: 0;\n",
   "  color: var(--wbh-fg);\n",
-  "  font: 13px/1.5 \"Segoe UI\", \"Microsoft YaHei\", system-ui, sans-serif;\n",
+  "  font: 13px/1.55 \"Segoe UI\", \"Microsoft YaHei\", system-ui, sans-serif;\n",
+  "  font-feature-settings: \"tnum\" 1;\n",
   "}\n",
   "\n",
   "@media (prefers-color-scheme: light) {\n",
   "  .wbh-root {\n",
   "    --wbh-fg: var(--dsw-fg, #1b2130);\n",
-  "    --wbh-bg-2: var(--dsw-bg-2, #f0f3f9);\n",
-  "    --wbh-line: var(--dsw-line, #dde3ee);\n",
-  "    --wbh-dim: var(--dsw-dim, #63708a);\n",
+  "    --wbh-bg: var(--dsw-bg, #f6f7fa);\n",
+  "    --wbh-bg-2: var(--dsw-bg-2, #ffffff);\n",
+  "    --wbh-bg-3: rgba(15, 23, 42, 0.035);\n",
+  "    --wbh-line: var(--dsw-line, #dfe4ee);\n",
+  "    --wbh-dim: var(--dsw-dim, #5f6b81);\n",
+  "    --wbh-faint: #98a2b6;\n",
   "  }\n",
   "}\n",
   "\n",
+  ".wbh-root *::selection { background: color-mix(in srgb, var(--wbh-accent) 30%, transparent); }\n",
+  "\n",
+  "/* ── 顶栏 ─────────────────────────────────────── */\n",
   ".wbh-head {\n",
   "  display: flex;\n",
   "  align-items: center;\n",
-  "  gap: 10px;\n",
-  "  padding: 14px 18px;\n",
+  "  gap: 12px;\n",
+  "  padding: 14px 20px 12px;\n",
   "  border-bottom: 1px solid var(--wbh-line);\n",
+  "  background: var(--wbh-bg);\n",
   "}\n",
-  ".wbh-head h2 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: 0.3px; }\n",
-  ".wbh-spacer { flex: 1; }\n",
+  ".wbh-brand { display: flex; align-items: center; gap: 10px; min-width: 0; }\n",
+  ".wbh-brand h2 { margin: 0; font-size: 14px; font-weight: 650; letter-spacing: 0.2px; }\n",
+  ".wbh-sub { font-size: 11px; color: var(--wbh-dim); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n",
+  ".wbh-sub.alert { color: var(--wbh-bad); }\n",
   "\n",
-  ".wbh-tabs { display: flex; gap: 4px; padding: 10px 18px 0; }\n",
+  ".wbh-dot {\n",
+  "  width: 8px;\n",
+  "  height: 8px;\n",
+  "  border-radius: 50%;\n",
+  "  flex: none;\n",
+  "  background: var(--wbh-faint);\n",
+  "  box-shadow: 0 0 0 3px color-mix(in srgb, var(--wbh-faint) 18%, transparent);\n",
+  "}\n",
+  ".wbh-dot.ok { background: var(--wbh-ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--wbh-ok) 20%, transparent); }\n",
+  ".wbh-dot.bad { background: var(--wbh-bad); box-shadow: 0 0 0 3px color-mix(in srgb, var(--wbh-bad) 20%, transparent); }\n",
+  "\n",
+  ".wbh-head-total { display: flex; align-items: baseline; gap: 6px; padding: 2px 10px; border-radius: 8px; background: var(--wbh-bg-3); }\n",
+  ".wbh-head-total b { font-size: 15px; font-weight: 700; letter-spacing: 0.2px; }\n",
+  ".wbh-head-total-label { font-size: 10.5px; color: var(--wbh-dim); letter-spacing: 0.08em; }\n",
+  ".wbh-head-total.low b { color: var(--wbh-warn); }\n",
+  ".wbh-busy { font-size: 11.5px; color: var(--wbh-dim); }\n",
+  "\n",
+  ".wbh-spacer { flex: 1; }\n",
+  ".wbh-dim { color: var(--wbh-dim); font-size: 11.5px; }\n",
+  "\n",
+  "/* ── Tabs ─────────────────────────────────────── */\n",
+  ".wbh-tabs {\n",
+  "  display: flex;\n",
+  "  gap: 18px;\n",
+  "  padding: 0 20px;\n",
+  "  border-bottom: 1px solid var(--wbh-line);\n",
+  "  background: var(--wbh-bg);\n",
+  "}\n",
   ".wbh-tab {\n",
-  "  padding: 6px 12px;\n",
-  "  border-radius: 8px 8px 0 0;\n",
-  "  border: 1px solid transparent;\n",
-  "  border-bottom: 0;\n",
+  "  padding: 9px 2px 8px;\n",
+  "  border: 0;\n",
+  "  border-bottom: 2px solid transparent;\n",
   "  background: none;\n",
-  "  color: inherit;\n",
+  "  color: var(--wbh-dim);\n",
   "  cursor: pointer;\n",
   "  font: inherit;\n",
-  "  opacity: 0.65;\n",
+  "  font-size: 12.5px;\n",
   "}\n",
-  ".wbh-tab:hover { opacity: 0.9; }\n",
-  ".wbh-tab.on { background: var(--wbh-bg-2); border-color: var(--wbh-line); opacity: 1; }\n",
+  ".wbh-tab:hover { color: var(--wbh-fg); }\n",
+  ".wbh-tab.on { color: var(--wbh-fg); font-weight: 600; border-bottom-color: var(--wbh-accent); }\n",
   "\n",
-  ".wbh-body { flex: 1; min-height: 0; overflow: auto; padding: 16px 18px 40px; }\n",
+  ".wbh-body { flex: 1; min-height: 0; overflow: auto; padding: 16px 20px 44px; }\n",
   "\n",
+  "/* ── 卡片 ─────────────────────────────────────── */\n",
+  ".wbh-card {\n",
+  "  border: 1px solid var(--wbh-line);\n",
+  "  border-radius: 14px;\n",
+  "  padding: 14px 16px;\n",
+  "  background: var(--wbh-bg-2);\n",
+  "  margin-bottom: 12px;\n",
+  "}\n",
+  ".wbh-card-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }\n",
+  ".wbh-label { font-size: 10.5px; font-weight: 650; letter-spacing: 0.09em; color: var(--wbh-dim); }\n",
+  ".wbh-section { margin: 18px 0 6px; }\n",
+  "\n",
+  ".wbh-grid-2 { display: grid; grid-template-columns: 1.7fr 1fr; gap: 12px; margin-bottom: 12px; }\n",
+  ".wbh-grid-2 .wbh-card { margin-bottom: 0; }\n",
+  "@media (max-width: 760px) { .wbh-grid-2 { grid-template-columns: 1fr; } }\n",
+  "\n",
+  "/* ── Hero ─────────────────────────────────────── */\n",
+  ".wbh-hero { border-left: 3px solid var(--wbh-accent); }\n",
+  ".wbh-hero.empty { border-left-color: var(--wbh-line); }\n",
+  ".wbh-hero-head { display: flex; align-items: center; gap: 8px; }\n",
+  ".wbh-hero-name { font-size: 15px; font-weight: 650; margin-top: 8px; }\n",
+  ".wbh-hero-name .wbh-dim { font-weight: 400; }\n",
+  ".wbh-hero-number { font-size: 32px; font-weight: 750; letter-spacing: 0.3px; margin: 4px 0 2px; line-height: 1.2; }\n",
+  ".wbh-hero-number.low { color: var(--wbh-warn); }\n",
+  ".wbh-hero-denom { font-size: 12px; font-weight: 500; color: var(--wbh-dim); margin-left: 6px; letter-spacing: 0; }\n",
+  ".wbh-hero-empty { color: var(--wbh-dim); font-size: 12.5px; padding: 14px 0 6px; }\n",
+  ".wbh-meta.row { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 8px; }\n",
+  "\n",
+  "/* ── Totals ───────────────────────────────────── */\n",
+  ".wbh-totals { display: flex; flex-direction: column; gap: 6px; }\n",
+  ".wbh-totals-row { display: flex; align-items: baseline; gap: 10px; }\n",
+  ".wbh-totals-row b { font-size: 19px; font-weight: 700; min-width: 74px; }\n",
+  ".wbh-totals-row b.low { color: var(--wbh-warn); }\n",
+  "\n",
+  "/* ── 账号列表 ─────────────────────────────────── */\n",
+  ".wbh-acc-list { display: flex; flex-direction: column; }\n",
+  ".wbh-acc-row {\n",
+  "  display: flex;\n",
+  "  align-items: center;\n",
+  "  gap: 10px;\n",
+  "  padding: 8px 10px;\n",
+  "  border-radius: 10px;\n",
+  "  border: 1px solid transparent;\n",
+  "}\n",
+  ".wbh-acc-row:hover { background: var(--wbh-bg-3); }\n",
+  ".wbh-acc-row.on { background: var(--wbh-bg-3); border-color: color-mix(in srgb, var(--wbh-accent) 35%, transparent); }\n",
+  ".wbh-acc-row.broken .wbh-acc-name { color: var(--wbh-bad); }\n",
+  ".wbh-acc-name { font-weight: 550; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n",
+  ".wbh-acc-credit { font-size: 14px; font-weight: 650; min-width: 84px; text-align: right; }\n",
+  ".wbh-acc-credit.low { color: var(--wbh-warn); }\n",
+  ".wbh-acc-exp { color: var(--wbh-faint); font-size: 11.5px; min-width: 48px; text-align: right; }\n",
+  ".wbh-acc-exp.low { color: var(--wbh-warn); }\n",
+  ".wbh-acc-row.maintain .wbh-acc-name { flex: 0 0 auto; max-width: 180px; }\n",
+  "\n",
+  ".wbh-region-tag {\n",
+  "  font-size: 10px;\n",
+  "  padding: 1px 7px;\n",
+  "  border-radius: 999px;\n",
+  "  letter-spacing: 0.05em;\n",
+  "  flex: none;\n",
+  "}\n",
+  ".wbh-region-tag.wbh-r-cn { color: var(--wbh-cn); background: color-mix(in srgb, var(--wbh-cn) 12%, transparent); }\n",
+  ".wbh-region-tag.wbh-r-intl { color: var(--wbh-intl); background: color-mix(in srgb, var(--wbh-intl) 12%, transparent); }\n",
+  ".wbh-region-tag.wbh-r-global { color: var(--wbh-global); background: color-mix(in srgb, var(--wbh-global) 12%, transparent); }\n",
+  "\n",
+  "/* ── Pills / 状态 ─────────────────────────────── */\n",
   ".wbh-pill {\n",
   "  font-size: 11px;\n",
   "  padding: 1px 8px;\n",
   "  border-radius: 999px;\n",
-  "  background: rgba(127, 127, 127, 0.14);\n",
+  "  background: var(--wbh-bg-3);\n",
   "  white-space: nowrap;\n",
   "}\n",
   ".wbh-pill.ok { color: var(--wbh-ok); }\n",
   ".wbh-pill.bad { color: var(--wbh-bad); }\n",
   ".wbh-pill.warn { color: var(--wbh-warn); }\n",
   "\n",
-  ".wbh-cards {\n",
-  "  display: grid;\n",
-  "  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));\n",
-  "  gap: 10px;\n",
-  "}\n",
-  ".wbh-card {\n",
-  "  border: 1px solid var(--wbh-line);\n",
+  ".wbh-alert {\n",
+  "  border: 1px solid color-mix(in srgb, var(--wbh-warn) 40%, transparent);\n",
+  "  background: color-mix(in srgb, var(--wbh-warn) 8%, transparent);\n",
+  "  color: var(--wbh-warn);\n",
+  "  font-size: 12px;\n",
   "  border-radius: 10px;\n",
-  "  padding: 12px;\n",
-  "  background: var(--wbh-bg-2);\n",
+  "  padding: 8px 12px;\n",
+  "  margin-bottom: 12px;\n",
+  "  white-space: pre-wrap;\n",
   "}\n",
-  ".wbh-card.on { border-color: var(--wbh-accent); box-shadow: inset 0 0 0 1px var(--wbh-accent); }\n",
-  ".wbh-card-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }\n",
+  ".wbh-alert.bad {\n",
+  "  border-color: color-mix(in srgb, var(--wbh-bad) 40%, transparent);\n",
+  "  background: color-mix(in srgb, var(--wbh-bad) 8%, transparent);\n",
+  "  color: var(--wbh-bad);\n",
+  "}\n",
+  ".wbh-bad-text { color: var(--wbh-bad); }\n",
   "\n",
-  ".wbh-credit { font-size: 22px; font-weight: 700; margin-top: 6px; }\n",
-  ".wbh-credit small { font-size: 11px; opacity: 0.6; font-weight: 500; }\n",
-  "\n",
-  ".wbh-bar { height: 6px; border-radius: 3px; background: rgba(127, 127, 127, 0.2); overflow: hidden; margin-top: 6px; }\n",
-  ".wbh-bar > i { display: block; height: 100%; background: var(--wbh-ok); }\n",
-  ".wbh-bar > i.low { background: var(--wbh-bad); }\n",
-  "\n",
-  ".wbh-meta { font-size: 11.5px; opacity: 0.62; margin-top: 4px; word-break: break-all; }\n",
-  "\n",
-  ".wbh-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; align-items: center; }\n",
-  "\n",
+  "/* ── 按钮 / 输入 ──────────────────────────────── */\n",
+  ".wbh-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; align-items: center; }\n",
   ".wbh-btn {\n",
   "  font: inherit;\n",
-  "  padding: 5px 11px;\n",
-  "  border-radius: 8px;\n",
+  "  font-size: 12.5px;\n",
+  "  padding: 5px 12px;\n",
+  "  border-radius: 9px;\n",
   "  border: 1px solid var(--wbh-line);\n",
   "  background: transparent;\n",
   "  color: inherit;\n",
   "  cursor: pointer;\n",
+  "  transition: border-color 120ms ease, background 120ms ease;\n",
   "}\n",
-  ".wbh-btn:hover { border-color: var(--wbh-accent); }\n",
+  ".wbh-btn:hover { border-color: color-mix(in srgb, var(--wbh-accent) 60%, var(--wbh-line)); }\n",
   ".wbh-btn.primary { background: var(--wbh-accent); border-color: var(--wbh-accent); color: #fff; }\n",
+  ".wbh-btn.primary:hover { background: color-mix(in srgb, var(--wbh-accent) 85%, #fff); }\n",
+  ".wbh-btn.ghost { border-color: transparent; color: var(--wbh-dim); }\n",
+  ".wbh-btn.ghost:hover { color: var(--wbh-fg); border-color: var(--wbh-line); }\n",
+  ".wbh-btn.danger:hover { border-color: var(--wbh-bad); color: var(--wbh-bad); }\n",
+  ".wbh-btn.sm { padding: 3px 10px; font-size: 12px; }\n",
   ".wbh-btn:disabled { opacity: 0.45; cursor: default; }\n",
   "\n",
-  ".wbh-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }\n",
-  ".wbh-tile { border: 1px solid var(--wbh-line); border-radius: 10px; padding: 10px 12px; background: var(--wbh-bg-2); }\n",
-  ".wbh-tile b { display: block; font-size: 19px; }\n",
-  ".wbh-tile span { font-size: 11.5px; opacity: 0.62; }\n",
-  "\n",
-  ".wbh-chart { display: flex; align-items: flex-end; gap: 3px; height: 110px; margin-top: 12px; }\n",
-  ".wbh-col { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; gap: 2px; }\n",
-  ".wbh-col i { display: block; background: var(--wbh-accent); border-radius: 2px 2px 0 0; min-height: 1px; }\n",
-  ".wbh-col i.credit { background: var(--wbh-warn); }\n",
-  "\n",
-  ".wbh-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }\n",
-  ".wbh-table th, .wbh-table td {\n",
-  "  text-align: left;\n",
-  "  padding: 4px 6px;\n",
-  "  border-bottom: 1px solid var(--wbh-line);\n",
-  "  white-space: nowrap;\n",
-  "}\n",
-  ".wbh-table th { opacity: 0.62; font-weight: 600; }\n",
-  "\n",
-  ".wbh-group { margin-top: 10px; }\n",
-  ".wbh-group-head { display: flex; justify-content: space-between; gap: 12px; font-size: 12.5px; }\n",
-  "\n",
-  ".wbh-note { font-size: 11.5px; opacity: 0.62; margin-top: 8px; }\n",
-  ".wbh-err { color: var(--wbh-bad); font-size: 12px; margin-top: 8px; white-space: pre-wrap; }\n",
-  "\n",
-  ".wbh-input,\n",
-  ".wbh-textarea {\n",
-  "  width: 100%;\n",
+  ".wbh-input, .wbh-select, .wbh-textarea {\n",
   "  font: inherit;\n",
-  "  padding: 6px 9px;\n",
-  "  border-radius: 8px;\n",
+  "  font-size: 12.5px;\n",
+  "  padding: 5px 9px;\n",
+  "  border-radius: 9px;\n",
   "  border: 1px solid var(--wbh-line);\n",
   "  background: transparent;\n",
   "  color: inherit;\n",
   "}\n",
-  ".wbh-textarea { min-height: 70px; font: 12px ui-monospace, Consolas, monospace; }\n",
+  ".wbh-select { padding: 4px 6px; }\n",
+  ".wbh-select option { background: var(--wbh-bg-2); color: var(--wbh-fg); }\n",
+  ".wbh-textarea { width: 100%; min-height: 64px; margin-top: 8px; font: 12px ui-monospace, Consolas, monospace; }\n",
+  ".wbh-maintain-label { width: 150px; }\n",
   "\n",
-  ".wbh-checkin { display: flex; align-items: center; gap: 8px; margin-top: 14px; flex-wrap: wrap; }\n",
+  "/* ── Tiles / 图表 ─────────────────────────────── */\n",
+  ".wbh-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 10px; margin-bottom: 14px; }\n",
+  ".wbh-tile { border: 1px solid var(--wbh-line); border-radius: 12px; padding: 10px 12px; background: var(--wbh-bg-2); }\n",
+  ".wbh-tile b { display: block; font-size: 18px; font-weight: 700; }\n",
+  ".wbh-tile span { font-size: 11px; color: var(--wbh-dim); }\n",
   "\n",
-  "/* ── 扫码登录卡 ───────────────────────────────────────────── */\n",
-  ".wbh-qr-card {\n",
-  "  border: 1px solid #2b2f45;\n",
-  "  border-radius: 12px;\n",
-  "  padding: 14px 16px;\n",
-  "  margin-bottom: 14px;\n",
-  "  background: linear-gradient(180deg, #1a1d2b 0%, #151824 100%);\n",
-  "  display: flex;\n",
-  "  flex-direction: column;\n",
-  "  gap: 10px;\n",
-  "  align-items: flex-start;\n",
+  ".wbh-bar { height: 6px; border-radius: 3px; background: var(--wbh-bg-3); overflow: hidden; margin-top: 6px; }\n",
+  ".wbh-bar > i { display: block; height: 100%; background: var(--wbh-ok); border-radius: 3px; }\n",
+  ".wbh-bar > i.low { background: var(--wbh-bad); }\n",
+  "\n",
+  ".wbh-flow { display: flex; align-items: flex-end; gap: 2px; height: 60px; margin: 10px 0 2px; }\n",
+  ".wbh-flow i { display: block; flex: 1; background: var(--wbh-accent); border-radius: 2px 2px 0 0; min-height: 1px; opacity: 0.9; }\n",
+  ".wbh-flow i.fail { background: var(--wbh-bad); }\n",
+  ".wbh-flow.mini { height: 30px; margin-top: 6px; }\n",
+  ".wbh-flow-scale { display: flex; justify-content: space-between; font-size: 10px; color: var(--wbh-faint); margin-bottom: 6px; }\n",
+  "\n",
+  ".wbh-chart { display: flex; align-items: flex-end; gap: 3px; height: 96px; margin-top: 4px; }\n",
+  ".wbh-col { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; gap: 2px; }\n",
+  ".wbh-col i { display: block; background: var(--wbh-accent); border-radius: 2px 2px 0 0; min-height: 1px; }\n",
+  ".wbh-col i.credit { background: var(--wbh-warn); }\n",
+  "\n",
+  "/* ── 表格 / 迷你列表 ──────────────────────────── */\n",
+  ".wbh-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 10px; }\n",
+  ".wbh-table th, .wbh-table td {\n",
+  "  text-align: left;\n",
+  "  padding: 5px 8px;\n",
+  "  border-bottom: 1px solid var(--wbh-line);\n",
+  "  white-space: nowrap;\n",
   "}\n",
-  ".wbh-qr-head { display: flex; flex-direction: column; gap: 2px; }\n",
-  ".wbh-qr-head b { font-size: 14px; }\n",
+  ".wbh-table th { color: var(--wbh-dim); font-weight: 600; font-size: 11px; }\n",
+  ".wbh-table tbody tr:hover { background: var(--wbh-bg-3); }\n",
+  ".wbh-mono { font-family: ui-monospace, Consolas, monospace; font-size: 11px; }\n",
+  "\n",
+  ".wbh-mini-list { display: flex; flex-direction: column; }\n",
+  ".wbh-mini-row { display: flex; align-items: center; gap: 10px; padding: 4px 2px; border-bottom: 1px solid var(--wbh-line); font-size: 11.5px; }\n",
+  ".wbh-mini-row:last-child { border-bottom: 0; }\n",
+  ".wbh-mini-time { color: var(--wbh-faint); font-variant-numeric: tabular-nums; }\n",
+  ".wbh-mini-model { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Consolas, monospace; font-size: 11px; }\n",
+  ".wbh-mini-status.ok { color: var(--wbh-ok); }\n",
+  ".wbh-mini-status.bad { color: var(--wbh-bad); font-weight: 650; }\n",
+  "\n",
+  ".wbh-note { font-size: 11.5px; color: var(--wbh-dim); margin-top: 8px; }\n",
+  ".wbh-note input[type=\"checkbox\"] { vertical-align: -2px; margin-right: 4px; }\n",
+  "\n",
+  "/* ── 折叠区 ───────────────────────────────────── */\n",
+  ".wbh-collapse { border: 1px solid var(--wbh-line); border-radius: 10px; margin-top: 10px; overflow: hidden; }\n",
+  ".wbh-collapse-head {\n",
+  "  display: flex;\n",
+  "  align-items: center;\n",
+  "  gap: 8px;\n",
+  "  width: 100%;\n",
+  "  padding: 8px 12px;\n",
+  "  border: 0;\n",
+  "  background: none;\n",
+  "  color: var(--wbh-fg);\n",
+  "  font: inherit;\n",
+  "  font-size: 12.5px;\n",
+  "  cursor: pointer;\n",
+  "  text-align: left;\n",
+  "}\n",
+  ".wbh-collapse-head:hover { background: var(--wbh-bg-3); }\n",
+  ".wbh-collapse-arrow { color: var(--wbh-faint); width: 12px; }\n",
+  ".wbh-collapse-title { font-weight: 550; }\n",
+  ".wbh-collapse-hint { color: var(--wbh-faint); font-size: 11px; }\n",
+  ".wbh-collapse-body { padding: 4px 12px 12px; border-top: 1px solid var(--wbh-line); }\n",
+  "\n",
+  "/* ── 系统状态 ─────────────────────────────────── */\n",
+  ".wbh-status-list { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; }\n",
+  ".wbh-status-row { display: flex; align-items: center; gap: 8px; padding: 5px 2px; border-bottom: 1px solid var(--wbh-line); font-size: 12px; }\n",
+  ".wbh-status-row:last-child { border-bottom: 0; }\n",
+  ".wbh-status-row .wbh-dot { width: 6px; height: 6px; box-shadow: none; }\n",
+  ".wbh-status-label { color: var(--wbh-dim); width: 84px; flex: none; }\n",
+  "\n",
+  "/* ── 扫码 ─────────────────────────────────────── */\n",
   ".wbh-qr-placeholder {\n",
   "  width: 200px;\n",
   "  height: 200px;\n",
-  "  border: 1px dashed #3a3f5c;\n",
-  "  border-radius: 10px;\n",
+  "  border: 1px dashed color-mix(in srgb, var(--wbh-faint) 50%, transparent);\n",
+  "  border-radius: 12px;\n",
   "  display: grid;\n",
   "  place-items: center;\n",
-  "  color: #7c8299;\n",
+  "  color: var(--wbh-faint);\n",
   "  font-size: 12px;\n",
   "  text-align: center;\n",
   "  padding: 8px;\n",
-  "  background: #10131d;\n",
+  "  margin-top: 10px;\n",
+  "  background: var(--wbh-bg-3);\n",
   "}\n",
-  ".wbh-qr-img {\n",
-  "  border-radius: 10px;\n",
-  "  background: #fff;\n",
-  "  padding: 6px;\n",
-  "  display: block;\n",
-  "}\n",
+  ".wbh-qr-img { border-radius: 12px; background: #fff; padding: 6px; display: block; margin-top: 10px; }\n",
   "",
 ].join("");
 
 exports.default = CSS;
 
   };
-
   __defs["index.js"] = function (require, module, exports) {
 /**
- * DSH Hub — 页面组装 + 槽注册（ESM）。
+ * DSH Hub UI v2 — index（CJS 源码，由 splice-v2.mjs 拼进 dist/client.js）。
  *
- * 导出三样：
- *   HubPage         主区域页面（5 个 tab）
- *   apply(ctx)      宿主客户端插件入口：注册 sidebar.panellist + main 两个槽
- *   mount(el, opts) 独立挂载：给老 iframe 版面板 / 本地调试页复用同一套组件
- *
- * 槽契约（本机安装包实测，见 .agent-tmp/team-brief-facts-2.md）：
- *   sidebar.panellist  kind=list   owner props { size, active }   元数据 { id, order, label }
- *   main               kind=keyed  元数据 { key }，key 必须与侧栏那条 id 相同
- *   → 两处都用 PANEL_ID = 'dsh-hub'。
- *
- * 模块边界（决定 build.mjs 怎么写）：
- *   · state.js / panels.js 依赖很轻，用 ESM import（单测直接 import 真实文件）；
- *   · 本文件是入口，宿主加载后必须立刻可用，所以它对内用 __require()——宿主 boot 会提供
- *     CommonJS 风格的 require，build.mjs 在 bundle 里也注册了同名模块。这样 apply()
- *     永远不会踩到打包器改写的命名空间对象，也不会出现 TDZ。
- *
- * React 依赖：宿主先把 'react' 交给 require（或在 globalThis.React 上放一份），本模块
- * 通过 state.js 的 getReact() 取，不直接 import 'react'，因此 node 下也能加载做单测。
+ * 页面组装 + 槽注册。三个 tab：总览 / 用量 / 管理。
+ * 顶栏：状态灯 + 副标题一行（出网 · 当前账号 · 对齐 · 账号数）+ 总积分 + 刷新。
  */
 const { actions, getReact, normalizeState, setReact } = require("state.js");
 const CSS = require("app.css.js").default;
 const { PANEL_ID, PANEL_ORDER, PANEL_NAME } = require("meta.js");
 
-/** 宿主 boot 交下来的 require（factory 的第一个参数）；apply 时写入。 */
 let hostRequire = null;
-
-/** 包内模块（打包器注册表里有的名字），不走宿主 require。 */
 const LOCAL_MODULES = new Set(['state.js', 'panels.js', 'meta.js', 'index.js', 'app.css.js']);
 
-/**
- * 入口专用 require：
- *   · 包内模块 → 打包器注册表（__wbhRequire）；
- *   · 真实依赖（react）→ 宿主的 factory require，退回 __wbhRequire。
- */
 const req = (name) => {
   if (!LOCAL_MODULES.has(name)) {
     if (typeof hostRequire === 'function') return hostRequire(name);
@@ -1208,21 +1628,24 @@ const req = (name) => {
   throw new Error('dsh-hub: require() 不可用，无法加载 ' + name);
 };
 
-/** factory 里把宿主 require 交给入口模块。 */
 function setHostRequire(fn) {
   hostRequire = typeof fn === 'function' ? fn : null;
 }
 
 const h = (...args) => getReact().createElement(...args);
+const panelsUtils = () => req('panels.js');
+const sumCreditsOf = (accounts) => panelsUtils().sumCredits(accounts);
+const fmtOf = (value, digits) => panelsUtils().fmt(value, digits);
+const accountNameOf = (account) => panelsUtils().accountName(account);
+const hostOf = (url) => panelsUtils().hostOf(url);
 
-/** 构建指纹：每次 build 重写，用来判断浏览器是否加载了新 bundle。 */
-const BUILD_STAMP = "rmwq1c8gx";
+/** 构建指纹：判断浏览器是否加载了新 bundle。 */
+const BUILD_STAMP = "hub-v2-20261128a";
 
 function useHook(name, ...args) {
   return getReact()[name](...args);
 }
 
-/** 订阅 store：React 18 用 useSyncExternalStore，老版本退回 useState + subscribe。 */
 exports.setHostRequire = setHostRequire;
 function useHubSnapshot(store) {
   const React = getReact();
@@ -1239,7 +1662,6 @@ function useHubSnapshot(store) {
   return snapshot;
 }
 
-/** 样式只注入一次；宿主卸载重挂也不会重复堆 style 标签。 */
 exports.useHubSnapshot = useHubSnapshot;
 function useStyles(doc = typeof document === 'undefined' ? null : document) {
   useHook('useEffect', () => {
@@ -1253,7 +1675,6 @@ function useStyles(doc = typeof document === 'undefined' ? null : document) {
   }, [doc]);
 }
 
-/** 侧栏图标：沿用旧 SSR 面板的视觉（卡片 + 磁条 + LED）。 */
 exports.useStyles = useStyles;
 function Glyph(props) {
   const size = typeof props?.size === 'number' ? props.size : 16;
@@ -1266,16 +1687,12 @@ function Glyph(props) {
   );
 }
 
-/**
- * 页面主体。
- * @param {{store?: object, loginUrl?: string, initialTab?: string}} props
- */
 exports.Glyph = Glyph;
 function HubPage(props) {
   useStyles();
   const store = props.store ?? defaultStore();
   const snapshot = useHubSnapshot(store);
-  const [tab, setTab] = useHook('useState', props.initialTab ?? 'accounts');
+  const [tab, setTab] = useHook('useState', props.initialTab ?? 'overview');
   const [notice, setNotice] = useHook('useState', null);
 
   useHook('useEffect', () => {
@@ -1292,26 +1709,68 @@ function HubPage(props) {
     onSwitch(uid) {
       setNotice(null);
       return store.run('切换中', () => actions.switchAccount(uid)).then((result) => {
-        if (result === null) return;
+        if (result === null) {
+          setNotice('切换失败：' + (store.getSnapshot().error || '未知错误'));
+          return null;
+        }
+        const name = result.accountRegion ? '（' + result.accountRegion + '）' : '';
         setNotice(
           result.verified === true
-            ? '已切换，探针 200 通过'
+            ? '已切换' + name + '，探针 200 通过'
             : result.verified === false
-              ? '已切换，但探针失败'
-              : '已切换，反代离线未验证',
+              ? '已切换' + name + '并写入 token.json；探针未通（token 已由 WorkBuddy 校验）'
+              : '已切换' + name + '，反代离线未验证',
         );
+        return result;
       });
     },
     onRefresh(uid) {
-      return store.run('刷新积分', () => actions.refreshCredentials(uid));
+      return store.run('刷新积分', () => actions.refreshCredentials(uid)).then((result) => {
+        if (result !== null) setNotice('积分已刷新');
+        return result;
+      });
+    },
+    onRefreshAll() {
+      return store.run('刷新全部积分', () => actions.refreshAllCredentials()).then((result) => {
+        if (result === null) return null;
+        const list = Array.isArray(result.results) ? result.results : Array.isArray(result) ? result : [];
+        const ok = list.filter((item) => item && item.ok === true).length;
+        const failed = list.length - ok;
+        setNotice('全部刷新完成：成功 ' + ok + (failed > 0 ? '，失败 ' + failed : '') + ' · 总积分 ' + fmtOf(sumCreditsOf((store.getSnapshot().state || {}).accounts || []).left));
+        return result;
+      });
     },
     onRemove(account) {
-      const label = account.label || account.nickname || account.uid;
+      const label = accountNameOf(account);
       if (typeof globalThis.confirm === 'function' && globalThis.confirm('从 hub 移除 ' + label + '？（不动 WorkBuddy）') !== true) return;
       return store.run('移除中', () => actions.removeAccount(account.uid));
     },
+    onLabel(uid, label) {
+      return store.run('改标签', () => actions.labelAccount(uid, label)).then((result) => {
+        if (result !== null) setNotice('标签已保存');
+        return result;
+      });
+    },
     onScan() {
-      return store.run('扫描中', () => actions.scanLogin());
+      return store.run('扫描中', () => actions.scanLogin()).then((result) => {
+        if (result === null) return null;
+        const saved = Array.isArray(result.accounts) ? result.accounts : result.account ? [result.account] : [];
+        const names = saved.map(accountNameOf);
+        setNotice('扫描完成：入库 ' + saved.length + ' 个账号' + (names.length > 0 ? '（' + names.join('、') + '）' : '') + '。不切当前反代账号。');
+        return result;
+      });
+    },
+    onScanAll() {
+      return store.run('快速入库', () => actions.scanAll()).then((result) => {
+        if (result === null) return null;
+        const imported = Array.isArray(result.imported) ? result.imported : [];
+        const skipped = Array.isArray(result.skipped) ? result.skipped : [];
+        setNotice('快速入库：新增 ' + imported.length + (imported.length > 0 ? '（' + imported.map(accountNameOf).join('、') + '）' : '') + (skipped.length > 0 ? '，跳过 ' + skipped.length + '（缺 token）' : ''));
+        return result;
+      });
+    },
+    onFetchRequests() {
+      return actions.proxyRequests();
     },
     onPaste(token, makeActive, region) {
       return store.run('导入中', () => actions.pasteToken(token, makeActive, { region }));
@@ -1335,7 +1794,6 @@ function HubPage(props) {
       });
     },
     onPollQr(stateToken, makeActive) {
-      // 轮询不占用全局 busy，失败时把错误交给卡片自己显示
       return actions.pollQr(stateToken, makeActive).then((result) => {
         if (result !== null && result.status === 'ready' && typeof store.refresh === 'function') store.refresh();
         return result;
@@ -1346,23 +1804,30 @@ function HubPage(props) {
   const TABS = req('panels.js').TABS;
   const active = TABS.find((entry) => entry.id === tab) ?? TABS[0];
   const Body = active.component;
-  const bodyProps = {
-    state,
-    busy,
-    notice,
-    onSwitch: handlers.onSwitch,
-    onRefresh: handlers.onRefresh,
-    onRemove: handlers.onRemove,
-    onScan: handlers.onScan,
-    onPaste: handlers.onPaste,
-    onStartQr: handlers.onStartQr,
-    onPollQr: handlers.onPollQr,
-    onSetRegion: handlers.onSetRegion,
-    onCodebuddyStatus: handlers.onCodebuddyStatus,
-    onImportCodebuddy: handlers.onImportCodebuddy,
-    regions: state === null ? [] : state.regions,
-  };
-  const lowCredit = state !== null && state.alarm ? state.alarm.lowCredit : 50;
+
+  // 顶栏副标题：出网点 · 当前账号 · 对齐状态（异常才红）· 账号数
+  const proxy = state === null ? null : state.proxy;
+  const subParts = [];
+  let subAlert = false;
+  if (state !== null) {
+    const egress = proxy.health && proxy.health.credit && proxy.health.credit.baseURL ? hostOf(proxy.health.credit.baseURL) : null;
+    if (proxy.health && proxy.health.up === true) {
+      subParts.push('反代 ' + (proxy.health.latencyMs ?? '?') + 'ms');
+      if (egress !== null) subParts.push(egress);
+    } else {
+      subParts.push('反代离线');
+      subAlert = true;
+    }
+    const activeAccount = (state.accounts || []).find((account) => account.active === true) ?? null;
+    subParts.push('当前 ' + (activeAccount ? accountNameOf(activeAccount) : '—'));
+    if (proxy.aligned !== true) {
+      subParts.push('未对齐');
+      subAlert = true;
+    }
+    subParts.push(state.accounts.length + ' 账号');
+  }
+  const sum = state === null ? null : sumCreditsOf(state.accounts);
+  const lowCredit = state !== null && state.alarm ? Number(state.alarm.lowCredit) || 50 : 50;
 
   return h(
     'div',
@@ -1370,21 +1835,32 @@ function HubPage(props) {
     h(
       'div',
       { className: 'wbh-head' },
-      h('h2', null, 'DSH Hub'),
-      h('span', { className: 'wbh-pill', title: '构建指纹' }, BUILD_STAMP),
-      state === null
-        ? null
-        : h('span', { className: 'wbh-pill ' + (state.proxy.health.up ? 'ok' : 'bad') }, '反代 ' + (state.proxy.health.up ? '在线' : '离线')),
-      state === null
-        ? null
-        : h('span', { className: 'wbh-pill ' + (state.proxy.aligned ? 'ok' : 'warn') }, state.proxy.aligned ? '账号对齐' : '账号不一致'),
-      state === null ? null : h('span', { className: 'wbh-pill' }, state.accounts.length + ' 个账号'),
-      state === null || state.credits === null
-        ? null
-        : h('span', { className: 'wbh-pill ' + (state.credits.left <= lowCredit ? 'warn' : 'ok') }, '剩余 ' + state.credits.left.toFixed(2)),
+      h(
+        'div',
+        { className: 'wbh-brand' },
+        h('span', {
+          className: 'wbh-dot ' + (state === null ? '' : proxy.health && proxy.health.up ? 'ok' : 'bad'),
+        }),
+        h(
+          'div',
+          null,
+          h('h2', { title: '构建 ' + BUILD_STAMP }, 'DSH Hub'),
+          state === null
+            ? null
+            : h('div', { className: 'wbh-sub' + (subAlert ? ' alert' : '') }, subParts.join(' · ')),
+        ),
+      ),
       h('span', { className: 'wbh-spacer' }),
-      busy ? h('span', { className: 'wbh-note' }, snapshot.busyLabel || '处理中…') : null,
-      h('button', { className: 'wbh-btn', disabled: busy, onClick: () => store.refresh() }, '刷新'),
+      sum !== null && sum.known > 0
+        ? h(
+            'div',
+            { className: 'wbh-head-total' + (sum.left <= lowCredit ? ' low' : '') },
+            h('span', { className: 'wbh-head-total-label' }, '总积分'),
+            h('b', null, fmtOf(sum.left)),
+          )
+        : null,
+      busy ? h('span', { className: 'wbh-busy' }, snapshot.busyLabel || '处理中…') : null,
+      h('button', { className: 'wbh-btn sm', disabled: busy, onClick: () => store.refresh() }, '刷新'),
     ),
     h(
       'div',
@@ -1406,33 +1882,28 @@ function HubPage(props) {
     h(
       'div',
       { className: 'wbh-body' },
-      snapshot.error === null ? null : h('div', { className: 'wbh-err' }, snapshot.error),
+      snapshot.error === null ? null : h('div', { className: 'wbh-alert bad' }, snapshot.error),
       notice === null ? null : h('div', { className: 'wbh-note' }, notice),
       state === null
         ? h('div', { className: 'wbh-note' }, snapshot.loading ? '加载中…' : 'DSH Hub 未就绪：' + (snapshot.error ?? '等待数据'))
-        : h(Body, { ...handlers, ...bodyProps, loginUrl: props.loginUrl }),
+        : h(Body, { ...handlers, state, busy, busyLabel: snapshot.busyLabel, notice, regions: state.regions, loginUrl: props.loginUrl, onGoUsage: () => setTab('usage'), onGoAdmin: () => setTab('admin') }),
     ),
   );
 }
 
-/** 单例 store：同一页面里不同挂载点共享轮询与错误态。 */
-let sharedStore = null;
 exports.HubPage = HubPage;
+let sharedStore = null;
 function defaultStore(options) {
   if (sharedStore === null) sharedStore = req('state.js').createHubStore(options);
   return sharedStore;
 }
-/** 测试用：丢弃单例。 */
+
 exports.defaultStore = defaultStore;
 function resetStore() {
   if (sharedStore !== null) sharedStore.stop();
   sharedStore = null;
 }
 
-/**
- * 独立挂载（iframe 版 / 手写调试页）：React 与 ReactDOM 由调用方注入。
- * @returns {{ unmount: () => void }}
- */
 exports.resetStore = resetStore;
 function mount(el, options = {}) {
   if (options.react !== undefined) setReact(options.react);
@@ -1452,7 +1923,7 @@ function mount(el, options = {}) {
   };
 }
 
-/** 从宿主 require 取 React 并注入；宿主没给就退回 globalThis.React。 */
+exports.mount = mount;
 function bindReact() {
   try {
     const impl = req('react');
@@ -1471,8 +1942,6 @@ function bindReact() {
   }
 }
 
-/** 客户端插件入口：两个槽、同一个 id，注册即生效。 */
-exports.mount = mount;
 function apply(ctx, config) {
   bindReact();
   const store = defaultStore({ intervalMs: config && Number.isFinite(config.pollMs) ? config.pollMs : undefined });
@@ -1501,7 +1970,6 @@ exports.PANEL_ORDER = PANEL_ORDER;
 exports.CSS = CSS;
 
   };
-
   var hostRequire = typeof __dshRequire__ === "function" ? __dshRequire__ : null;
   var entry = __wbhRequire("index.js", hostRequire);
   window.__ModuleLoader__.load({

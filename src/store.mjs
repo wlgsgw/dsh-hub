@@ -4,7 +4,7 @@
  * One record per WorkBuddy account. Tokens never leave this process except as a
  * redacted mask; the panel only ever receives metadata + credit numbers.
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { writeFileSync as writeFileRaw } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -37,12 +37,37 @@ export function maskToken(token) {
 }
 
 export class AccountStore {
+  #loadedMtime = 0;
+
   constructor(home) {
     this.home = home;
     this.file = join(home, 'accounts.json');
     this.creditsDir = join(home, 'credits');
     mkdirSync(this.creditsDir, { recursive: true });
     this.data = this.#load();
+    this.#loadedMtime = this.#currentMtime();
+  }
+
+  /** accounts.json 的当前 mtime；读不到（不存在/被锁）返回 0。 */
+  #currentMtime() {
+    try {
+      return statSync(this.file).mtimeMs;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * 文件被别的进程改过（独立导入脚本 / 另一个 DSH 窗口）就先重读再动内存。
+   * 没有这道闸，内存里的旧列表会在下一次 #save() 时把外部新导入的账号抹掉 ——
+   * 2026-11-28 菠少入库两分钟后就被积分轮询 save() 冲掉，就是这个坑。
+   */
+  #reloadIfChanged() {
+    const mtime = this.#currentMtime();
+    if (mtime === 0 || mtime === this.#loadedMtime) return;
+    const fresh = this.#load();
+    this.data = fresh;
+    this.#loadedMtime = mtime;
   }
 
   #load() {
@@ -60,6 +85,8 @@ export class AccountStore {
   }
 
   #save() {
+    // 写盘前最后一次对账：别的进程可能刚好在读取与写入之间导入了新账号。
+    this.#reloadIfChanged();
     const tmp = `${this.file}.${randomUUID()}.tmp`;
     writeUtf8(tmp, JSON.stringify(this.data, null, 2));
     try {
@@ -68,14 +95,17 @@ export class AccountStore {
       /* best effort on filesystems without POSIX modes */
     }
     renameSync(tmp, this.file);
+    this.#loadedMtime = this.#currentMtime();
   }
 
   list() {
+    this.#reloadIfChanged();
     return this.data.accounts.map((account) => this.#publicView(account));
   }
 
   /** 按区域取账号（不传则不筛）。 */
   listByRegion(region) {
+    this.#reloadIfChanged();
     const wanted = region === undefined ? null : normalizeRegion(region);
     return this.data.accounts
       .filter((account) => wanted === null || normalizeRegion(account.region) === wanted)
@@ -84,6 +114,7 @@ export class AccountStore {
 
   /** 每个区域各有多少账号，面板用来画切换标。 */
   regionCounts() {
+    this.#reloadIfChanged();
     const counts = {};
     for (const account of this.data.accounts) {
       const region = normalizeRegion(account.region);
@@ -101,6 +132,7 @@ export class AccountStore {
   }
 
   raw(uid) {
+    this.#reloadIfChanged();
     return this.data.accounts.find((account) => account.uid === uid) ?? null;
   }
 
@@ -132,6 +164,7 @@ export class AccountStore {
 
   /** Insert or update by uid; refreshes token/exp when a newer token is supplied. */
   upsert(record, { makeActive = false } = {}) {
+    this.#reloadIfChanged();
     const payload = decodeJwtPayload(record.token);
     if (payload === null) throw new Error('token is not a JWT');
     const uid = record.uid ?? payload.sub;

@@ -29,7 +29,7 @@
    - `workbuddy.*` → `<用户>/.workbuddy/...`
    也可以用环境变量 `WB_HUB_CONFIG` 指到自定义配置文件。
 3. **反代地址**：`proxy.baseURL` 默认 `http://127.0.0.1:8787`。若本机反代端口不同，改这里。
-4. **前端产物**：`dist/client.js` 由 `web/` 构建而来；若改了 `web/*.js`，执行 `node web/build.mjs` 重新生成，并用 `node web/build.mjs --check` 确认一致，否则前端与后端 API 会错位。
+4. **前端产物**：UI v2（2026-11-28 起）源码在 `web-v2/`（三 tab：总览/用量/管理），改完执行 `node web-v2/splice-v2.mjs` 拼进 `dist/client.js`，详见 `web-v2/README.md`。旧版 `web/`（五 tab）保留作参考，不再与产物同步。
 5. **平台差异**：Windows 支持 L0 内存扫描（`scan-token.ps1`）；macOS / Linux 上该方式不可用，请用扫码登录或粘贴 token（L1/L2）。其余功能三平台一致。
 6. **自检**：换机后跑 `node scripts/smoke.mjs`（服务冒烟）与工作区根目录的 `hub-fix-linkcheck.mjs` / `hub-fix-selftest.mjs`（区域与回滚），全部 PASS 即为兼容。诊断脚本支持 `HUB_SRC=<插件src目录>` 或第一个参数指定源码路径。
 

@@ -7,9 +7,19 @@ const CSS = `
 :root {
   --bg: #0f1115; --card: #171a21; --card-2: #1d222b; --line: #2a3140;
   --fg: #e7ecf3; --dim: #8b96a8; --ok: #35c48a; --warn: #f0b429; --bad: #ef5b5b; --accent: #4c8dff;
+  /* 区域标识色：国内=青绿（人民币/腾讯云侧），海外=紫蓝（独立额度池）。配色也用于分组标题与卡片左边框。 */
+  --cn: #2fd6a8; --cn-soft: rgba(47, 214, 168, .12); --cn-line: rgba(47, 214, 168, .38);
+  --intl: #a78bfa; --intl-soft: rgba(167, 139, 250, .12); --intl-line: rgba(167, 139, 250, .38);
+  --global: #60a5fa; --global-soft: rgba(96, 165, 250, .12); --global-line: rgba(96, 165, 250, .38);
+  --unknown: #8b96a8; --unknown-soft: rgba(139, 150, 168, .12); --unknown-line: rgba(139, 150, 168, .34);
 }
 @media (prefers-color-scheme: light) {
-  :root { --bg: #f4f6fa; --card: #ffffff; --card-2: #f0f3f9; --line: #dde3ee; --fg: #1b2130; --dim: #63708a; }
+  :root { --bg: #f4f6fa; --card: #ffffff; --card-2: #f0f3f9; --line: #dde3ee; --fg: #1b2130; --dim: #63708a;
+    --cn: #0f9e77; --cn-soft: rgba(15, 158, 119, .10); --cn-line: rgba(15, 158, 119, .40);
+    --intl: #7c5cf0; --intl-soft: rgba(124, 92, 240, .10); --intl-line: rgba(124, 92, 240, .40);
+    --global: #2563eb; --global-soft: rgba(37, 99, 235, .10); --global-line: rgba(37, 99, 235, .40);
+    --unknown: #63708a; --unknown-soft: rgba(99, 112, 138, .10); --unknown-line: rgba(99, 112, 138, .34);
+  }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--fg);
@@ -23,6 +33,22 @@ main { padding: 18px 20px 40px; display: grid; gap: 16px; max-width: 1180px; }
 section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
 section h2 { margin: 0 0 10px; font-size: 13px; font-weight: 650; color: var(--dim); letter-spacing: .6px; text-transform: uppercase; }
 .accounts { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+.acc-group { margin-bottom: 20px; }
+.acc-group-head { display: flex; align-items: center; gap: 10px; padding: 8px 0 4px; }
+.acc-group-head b { font-size: 13.5px; letter-spacing: .02em; }
+.acc-group-head::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+.acc-group-desc { margin: 0 0 8px; font-size: 11.5px; }
+/* 区域主题：分组标题、徽章、卡片左边框统一用同一组色，扫一眼就能分清国内/海外。 */
+.acc-group[data-region="cn"] { --r: var(--cn); --r-soft: var(--cn-soft); --r-line: var(--cn-line); }
+.acc-group[data-region="intl"] { --r: var(--intl); --r-soft: var(--intl-soft); --r-line: var(--intl-line); }
+.acc-group[data-region="global"] { --r: var(--global); --r-soft: var(--global-soft); --r-line: var(--global-line); }
+.acc-group[data-region="unknown"] { --r: var(--unknown); --r-soft: var(--unknown-soft); --r-line: var(--unknown-line); }
+.acc-group-head b { color: var(--r); }
+.acc-group-head::after { background: linear-gradient(to right, var(--r-line), transparent); }
+.acc-group .account { border-left: 3px solid var(--r-line); }
+.acc-group .account:hover { border-left-color: var(--r); }
+.acc-badge { padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  color: var(--r); background: var(--r-soft); border: 1px solid var(--r-line); letter-spacing: .03em; }
 .account { border: 1px solid var(--line); border-radius: 10px; padding: 12px; background: var(--card-2); position: relative; }
 .account.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
 .account .row { display: flex; align-items: center; gap: 8px; }
@@ -70,6 +96,11 @@ th { color: var(--dim); font-weight: 600; }
 .account .meta.dry { color: var(--bad); }
 .err { color: var(--bad); font-size: 12.5px; margin-top: 8px; white-space: pre-wrap; }
 .ok { color: var(--ok); }
+.bad { color: var(--bad); }
+.scanout { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; font-size: 12.5px; }
+.scanlist { list-style: none; margin: 6px 0 10px; padding: 0; }
+.scanlist li { padding: 3px 0; border-bottom: 1px solid var(--line); }
+.scanlist li:last-child { border-bottom: 0; }
 .hidden { display: none !important; }
 `;
 
@@ -82,13 +113,58 @@ const PANEL_SCRIPT = [
   "  return json;",
   "};",
   "const el = (tag, cls, text) => { const node = document.createElement(tag); if (cls) node.className = cls; if (text !== undefined) node.textContent = text; return node; };",
+  "const ESC_MAP = { 38: '&amp;', 60: '&lt;', 62: '&gt;', 34: '&quot;', 39: '&#39;' };",
+  "const ESC_RE = new RegExp('[' + String.fromCharCode(38, 60, 62, 34, 39) + ']', 'gu');",
+  "const escapeHtml = (value) => String(value).replace(ESC_RE, (ch) => ESC_MAP[ch.charCodeAt(0)]);",
   "const fmt = (n, d = 2) => (Number(n) || 0).toLocaleString('zh-CN', { maximumFractionDigits: d });",
   "const shortDate = (ms) => new Date(ms).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });",
   "function renderAccounts(state) {",
   "  const host = document.getElementById('accounts');",
   "  host.replaceChildren();",
   "  if (state.accounts.length === 0) host.append(el('div', 'note', '还没有账号。用下面的「扫描当前登录」或「粘贴 token」添加第一个。'));",
-  "  for (const account of state.accounts) {",
+  "  /* 国内站与海外站是两套独立部署：账号、积分、token 互不通用，分组展示避免切错。 */",
+  "  const GROUPS = [",
+  "    { id: 'cn', title: '国内站（中国大陆）', badge: 'CN', desc: 'workbuddy.cn · 上游 copilot.tencent.com', match: (r) => r === 'cn' },",
+  "    { id: 'intl', title: '国际版 WorkBuddy', badge: 'INTL', desc: 'workbuddy.ai · 独立额度池', match: (r) => r === 'intl' },",
+  "    { id: 'global', title: 'CodeBuddy 全球站', badge: 'GLOBAL', desc: 'codebuddy.ai · 独立额度池', match: (r) => r === 'global' },",
+  "  ];",
+  "  const regionOf = (a) => (a.region || 'cn');",
+  "  for (const group of GROUPS) {",
+  "    const members = state.accounts.filter((a) => group.match(regionOf(a)));",
+  "    if (members.length === 0) continue;",
+  "    const section = el('div', 'acc-group');",
+  "    section.dataset.region = group.id;",
+  "    const head = el('div', 'acc-group-head');",
+  "    head.append(el('b', '', group.title));",
+  "    head.append(el('span', 'acc-badge', group.badge));",
+  "    head.append(el('span', 'pill', members.length + ' 个'));",
+  "    const activeHere = members.some((a) => a.active);",
+  "    if (activeHere) head.append(el('span', 'pill ok', '当前用此区'));",
+  "    section.append(head);",
+  "    section.append(el('div', 'note acc-group-desc', group.desc));",
+  "    const grid = el('div', 'accounts');",
+  "    for (const account of members) grid.append(buildAccountCard(account));",
+  "    section.append(grid);",
+  "    host.append(section);",
+  "  }",
+  "  /* 兜底：区域字段不认识的历史账号单独放一组，避免被静默吞掉。 */",
+  "  const known = new Set(GROUPS.map((g) => g.id));",
+  "  const orphans = state.accounts.filter((a) => !known.has(regionOf(a)));",
+  "  if (orphans.length > 0) {",
+  "    const section = el('div', 'acc-group');",
+  "    section.dataset.region = 'unknown';",
+  "    const head = el('div', 'acc-group-head');",
+  "    head.append(el('b', '', '未标注区域'));",
+  "    head.append(el('span', 'acc-badge', 'UNKNOWN'));",
+  "    head.append(el('span', 'pill bad', orphans.length + ' 个'));",
+  "    section.append(head);",
+  "    const grid = el('div', 'accounts');",
+  "    for (const account of orphans) grid.append(buildAccountCard(account));",
+  "    section.append(grid);",
+  "    host.append(section);",
+  "  }",
+  "}",
+  "function buildAccountCard(account) {",
   "    const card = el('div', 'account' + (account.active ? ' active' : ''));",
   "    const row = el('div', 'row');",
   "    row.append(el('span', 'name', account.label || account.nickname || account.uid.slice(0, 8)));",
@@ -96,6 +172,10 @@ const PANEL_SCRIPT = [
   "    if (account.broken) row.append(el('span', 'pill bad', 'token 已过期'));",
   "    card.append(row);",
   "    card.append(el('div', 'meta', 'uid ' + account.uid + ' · ' + account.type + (account.phone ? ' · ' + account.phone : '')));",
+  "    /* 卡片自带区域标签：分组已按区域拆开，这里再标一次，便于单独复制/截图时辨认。 */",
+  "    const REGION_LABEL = { cn: 'CN 国内', intl: 'INTL 国际', global: 'GLOBAL 海外' };",
+  "    const regionKey = account.region || 'cn';",
+  "    card.append(el('div', 'meta', REGION_LABEL[regionKey] || ('未知区域 · ' + regionKey)));",
   "    card.append(el('div', 'meta', '来源 ' + account.obtainedBy + ' · token ' + account.tokenMask + ' · 到期 ' + (account.expiresInHours !== null ? account.expiresInHours + 'h' : '?')));",
   "    const credits = account.credits;",
   "    if (credits) {",
@@ -138,8 +218,7 @@ const PANEL_SCRIPT = [
   "    };",
   "    actions.append(switchBtn, refreshBtn, removeBtn);",
   "    card.append(actions);",
-  "    host.append(card);",
-  "  }",
+  "    return card;",
   "}",
   "function renderChain(state) {",
   "  const host = document.getElementById('chain');",
@@ -303,6 +382,31 @@ const PANEL_SCRIPT = [
   "    errBox.textContent = error.message;",
   "  } finally { button.disabled = false; button.textContent = '扫描当前登录'; }",
   "};",
+  "document.getElementById('btn-scan-all').onclick = async (event) => {",
+  "  const button = event.target;",
+  "  const box = document.getElementById('scan-all-out');",
+  "  button.disabled = true; button.textContent = '扫描全部来源…';",
+  "  box.classList.remove('hidden'); box.innerHTML = '<div class=\"note\">正在巡检本机登录态…</div>';",
+  "  try {",
+  "    const report = await api('/api/login/scan-all');",
+  "    const rows = report.probes.map((p) => {",
+  "      const mark = p.available ? '<span class=\"ok\">可用</span>' : '<span class=\"bad\">不可用</span>';",
+  "      const reason = p.available ? '' : ' <em>' + escapeHtml(String(p.reason || '')) + '</em>';",
+  "      return '<li>' + mark + ' <b>' + p.source + '</b> · ' + (p.accounts || []).length + ' 个账号' + reason + '</li>';",
+  "    }).join('');",
+  "    const accs = report.accounts.map((a) => {",
+  "      const badge = a.inHub ? '<span class=\"ok\">已在 hub</span>' : '<span class=\"bad\">未入库</span>';",
+  "      const left = a.expiresInH === null || a.expiresInH === undefined ? '' : (' · 剩 ' + Math.round(a.expiresInH) + 'h');",
+  "      return '<li>' + badge + ' <b>' + escapeHtml(a.nickname || a.uid.slice(0, 12)) + '</b> · ' + a.sources.join(' + ') + left + '</li>';",
+  "    }).join('');",
+  "    box.innerHTML = '<div class=\"note\">来源：' + report.summary.sourcesAvailable + '/' + report.summary.sourcesTotal + ' 可用 · 发现 ' + report.summary.accountsFound + ' 个账号 · 未入库 ' + report.summary.missingFromHub + ' 个</div>'",
+  "      + '<ul class=\"scanlist\">' + rows + '</ul><ul class=\"scanlist\">' + accs + '</ul>';",
+  "    errBox.classList.add('hidden');",
+  "  } catch (error) {",
+  "    box.classList.add('hidden');",
+  "    errBox.classList.remove('hidden'); errBox.textContent = error.message;",
+  "  } finally { button.disabled = false; button.textContent = '扫描全部来源'; }",
+  "};",
   "document.getElementById('btn-paste').onclick = async (event) => {",
   "  const button = event.target;",
   "  const token = document.getElementById('tok').value.trim();",
@@ -350,6 +454,9 @@ function renderPanel({ clientToken }) {
   '  <section><h2>登录 / 添加账号</h2><div class="grid2">',
   '    <div><div class="note">L0 · 扫描当前 WorkBuddy 登录态（只读内存，约 20–120 秒）</div>',
   '      <div class="actions"><button id="btn-scan">扫描当前登录</button></div>',
+  '      <div class="note" style="margin-top:14px">全源 · 巡检本机所有登录态（WorkBuddy 快照/DB、CodeBuddy、反代 token、hub 库），只读不写</div>',
+  '      <div class="actions"><button id="btn-scan-all">扫描全部来源</button></div>',
+  '      <div id="scan-all-out" class="scanout hidden"></div>',
   '      <div class="note" style="margin-top:14px">L2 · 内嵌登录页（登录完成后回来点「扫描当前登录」收口）</div>',
   '      <div class="actions"><button id="btn-embed">打开内嵌登录</button></div></div>',
   '    <div><div class="note">L1 · 粘贴 token（JWT 或 Bearer …），可顺手设为当前反代账号</div>',

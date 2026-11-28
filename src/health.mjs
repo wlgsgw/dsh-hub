@@ -66,14 +66,47 @@ export function regionConsistent(proxyToken, upstreamBaseURL) {
   return tokenSide === upstreamSide;
 }
 
+/**
+ * 反代健康：一次瞬时探测，带重试。
+ *
+ * 为什么必须重试：「反代 离线」的红字只需要一次抖动就能吓到人 —— 反代正在重启（Windows 上
+ * 杀进程→重新监听之间总有 1~3 秒空窗）、瞬时 4s 超时、或者 Node fetch 偶发 ECONNRESET，
+ * 单次探测失败就把整页刷成离线。这里对失败再连续重试 MAX_ATTEMPTS-1 次（间隔 250ms），
+ * 只有持续不可达才判离线；错误文案里带上尝试次数，方便区分「真没起来」和「刚抖了一下」。
+ */
+const HEALTH_ATTEMPTS = 3;
+const HEALTH_RETRY_MS = 250;
+
 export async function proxyHealth(proxy) {
-  try {
-    const response = await fetch(`${proxy.baseURL}/healthz`, { signal: AbortSignal.timeout(4000) });
-    const json = await response.json();
-    return { up: true, ...json };
-  } catch (error) {
-    return { up: false, error: String(error?.message ?? error) };
+  const target = `${proxy.baseURL}/healthz`;
+  const failures = [];
+  for (let attempt = 1; attempt <= HEALTH_ATTEMPTS; attempt += 1) {
+    const started = Date.now();
+    try {
+      const response = await fetch(target, { signal: AbortSignal.timeout(4000), headers: { connection: 'close' } });
+      const json = await response.json();
+      return {
+        up: true,
+        ...json,
+        checkedAt: Date.now(),
+        latencyMs: Date.now() - started,
+        attempts: attempt,
+        // 之前失败过、这次成功了：面板可以据此提示「刚重启过」，而不是假装一直在线
+        recoveredAfter: failures.length > 0 ? failures.length : 0,
+      };
+    } catch (error) {
+      failures.push(String(error?.message ?? error));
+      if (attempt < HEALTH_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, HEALTH_RETRY_MS));
+    }
   }
+  return {
+    up: false,
+    checkedAt: Date.now(),
+    attempts: HEALTH_ATTEMPTS,
+    error: failures[failures.length - 1] ?? 'unknown',
+    errors: failures,
+    target,
+  };
 }
 
 export function readProxyToken(pluginDir) {
@@ -117,3 +150,5 @@ export function accountsAligned(proxyToken, snapshot) {
   if (typeof proxyToken.sub !== 'string' || typeof snapshot.uid !== 'string') return false;
   return proxyToken.sub === snapshot.uid;
 }
+
+// reload marker: 2026-11-21 19:57 health retry

@@ -22,19 +22,18 @@ export function readConfig(file = process.env.WB_HUB_CONFIG || join(ROOT, 'dsh-h
   const candidate = existsSync(file) ? file : existsSync(join(ROOT, 'dsh-hub.json.example')) ? join(ROOT, 'dsh-hub.json.example') : file;
   const raw = existsSync(candidate) ? JSON.parse(readFileSync(candidate, 'utf8')) : {};
   const home = expandHome(raw.home ?? '~/.dsh/wb-hub');
-  // 跨用户兼容：绝对路径原样用；~ 开头先展开 home；相对路径相对包根解析。
-  // 这样 ~/.dsh/wb-proxy 与 ./relative 都能在不同用户机器上正确落点，
-  // 不会因为包被装到另一个 profile 而指错目录。
+  // pluginDir 也必须先展开 ~：否则 "~/.dsh/wb-proxy" 会被 resolve 成 <包目录>/~/.dsh/wb-proxy，
+  // 一键切换写 token.json 时直接 ENOENT，面板上表现为"账号切不动"。
   const rawProxyDir = raw.proxy?.pluginDir ?? '~/.dsh/wb-proxy';
-  const proxyDir = isAbsolute(rawProxyDir)
-    ? rawProxyDir
-    : rawProxyDir.startsWith('~')
-      ? expandHome(rawProxyDir)
-      : resolve(ROOT, rawProxyDir);
+  const expandedProxyDir = expandHome(rawProxyDir);
+  const proxyDir = isAbsolute(expandedProxyDir) ? expandedProxyDir : resolve(ROOT, expandedProxyDir);
   return {
     ...raw,
     configFile: candidate,
     home,
+    // clientToken 在配置里写在 proxy.clientToken 下，但 server 各处按 cfg.clientToken 读取。
+    // 这里提升到顶层并保留 proxy 下的原值，避免面板注入空 token 导致所有 API 401。
+    clientToken: raw.clientToken ?? raw.proxy?.clientToken ?? '',
     proxy: { ...(raw.proxy ?? {}), pluginDir: proxyDir },
     workbuddy: {
       home: expandHome(raw.workbuddy?.home ?? '~/.workbuddy'),
@@ -45,3 +44,5 @@ export function readConfig(file = process.env.WB_HUB_CONFIG || join(ROOT, 'dsh-h
     },
   };
 }
+
+// hub reload marker: 2026-11-21 19:41 (reload to pick up pluginDir)
